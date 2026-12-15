@@ -53,6 +53,35 @@ export function validateAgentAction(args: {
       return { allowed: false, recoverable: true, riskLevel: args.modelResponse.risk_level,
         reason: "Navigation requires a valid http(s) URL. No action was executed; choose a current page link or correct the URL." };
     }
+    if (action.type === "run_parallel") {
+      if (actions.length !== 1) {
+        return {
+          allowed: false,
+          recoverable: true,
+          riskLevel: args.modelResponse.risk_level,
+          reason: "run_parallel must be the only action in its response. Return run_parallel by itself.",
+        };
+      }
+      if (!action.parallelTasks?.length) {
+        return {
+          allowed: false,
+          recoverable: true,
+          riskLevel: args.modelResponse.risk_level,
+          reason: "run_parallel requires at least one item in parallelTasks with url and goal.",
+        };
+      }
+      const invalidTask = action.parallelTasks.find(
+        (item) => !item.url || !item.goal?.trim() || !isSafeNavigationUrl(item.url, args.observation.url),
+      );
+      if (invalidTask) {
+        return {
+          allowed: false,
+          recoverable: true,
+          riskLevel: args.modelResponse.risk_level,
+          reason: "Every run_parallel task requires a valid http(s) url and a non-empty goal.",
+        };
+      }
+    }
   }
   return {
     allowed: true,

@@ -3,7 +3,9 @@ import { Check, Download, LoaderCircle, RefreshCw, Save, Trash2, Upload, Wifi } 
 import {
   DEFAULT_SETTINGS,
   JEV_MODEL,
+  MAX_PARALLEL_TABS,
   MAX_REQUEST_TIMEOUT_SECONDS,
+  MIN_PARALLEL_TABS,
   MIN_REQUEST_TIMEOUT_SECONDS,
   PROVIDER_DEFAULT_BASE_URLS,
   PROVIDER_DEFAULT_MODELS,
@@ -547,6 +549,18 @@ export function SettingsPanel({
             step={1}
             type="number"
             onChange={(event) => onChange({ ...settings, maxActionsPerResponse: Number(event.target.value) })}
+          />
+        </label>
+
+        <label>
+          Max parallel tabs
+          <input
+            value={settings.maxParallelTabs ?? DEFAULT_SETTINGS.maxParallelTabs}
+            min={MIN_PARALLEL_TABS}
+            max={MAX_PARALLEL_TABS}
+            step={1}
+            type="number"
+            onChange={(event) => onChange({ ...settings, maxParallelTabs: Number(event.target.value) })}
           />
         </label>
 

@@ -8,13 +8,14 @@ import {
   saveChatSuggestions,
   saveTaskDraft,
 } from "../../shared/storage";
-import type { AgentChatMessage, AgentLogEntry, JevSettings, ModelRetryStatus } from "../../shared/types";
+import type { AgentChatMessage, AgentLogEntry, JevSettings, ModelRetryStatus, ParallelWorkerStatus } from "../../shared/types";
 import { FileStagingPanel } from "./FileStagingPanel";
 import { Markdown } from "./Markdown";
 
 interface ChatPanelProps {
   messages: AgentChatMessage[];
   currentLog?: AgentLogEntry;
+  workers?: ParallelWorkerStatus[];
   running: boolean;
   waitingForModel: boolean;
   modelRetryStatus?: ModelRetryStatus;
@@ -25,10 +26,12 @@ interface ChatPanelProps {
   onSend: (message: string) => Promise<void>;
   onRerun: (message: string) => Promise<void>;
   onStop: () => Promise<void>;
+  onStopWorker?: (workerId: string) => Promise<void>;
+  onFocusWorkerTab?: (tabId: number) => Promise<void>;
   onClear: () => Promise<void>;
 }
 
-export function ChatPanel({ messages, currentLog, running, waitingForModel, modelRetryStatus, disabled, model, jevMode = "off", hasJevKey = false, onSend, onRerun, onStop, onClear }: ChatPanelProps) {
+export function ChatPanel({ messages, currentLog, workers = [], running, waitingForModel, modelRetryStatus, disabled, model, jevMode = "off", hasJevKey = false, onSend, onRerun, onStop, onStopWorker, onFocusWorkerTab, onClear }: ChatPanelProps) {
   const jevActive = jevMode !== "off" && hasJevKey;
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
@@ -122,6 +125,52 @@ export function ChatPanel({ messages, currentLog, running, waitingForModel, mode
             onRerun={onRerun}
           />
         ))}
+        {running && workers.length > 0 ? (
+          <div className="worker-pill-strip" role="region" aria-label="Parallel tab workers">
+            {workers.map((worker) => {
+              const active = worker.status === "queued" || worker.status === "running";
+              const canFocus = typeof worker.tabId === "number" && Boolean(onFocusWorkerTab);
+              return (
+                <div
+                  key={worker.id}
+                  className={`worker-pill is-${worker.status}`}
+                  title={worker.lastMessage || worker.url}
+                >
+                  <button
+                    type="button"
+                    className="worker-pill-main"
+                    disabled={!canFocus}
+                    onClick={() => {
+                      if (typeof worker.tabId === "number" && onFocusWorkerTab) {
+                        void onFocusWorkerTab(worker.tabId);
+                      }
+                    }}
+                  >
+                    <span className="worker-pill-dot" aria-hidden="true" />
+                    <span className="worker-pill-alias">{worker.tabAlias || "queued"}</span>
+                    <span className="worker-pill-label">{worker.label}</span>
+                    {worker.step > 0 ? (
+                      <span className="worker-pill-step">
+                        {worker.step}/{worker.maxSteps}
+                      </span>
+                    ) : null}
+                  </button>
+                  {active && onStopWorker ? (
+                    <button
+                      type="button"
+                      className="worker-pill-stop"
+                      aria-label={`Stop ${worker.label}`}
+                      title={`Stop ${worker.label}`}
+                      onClick={() => void onStopWorker(worker.id)}
+                    >
+                      <X aria-hidden="true" />
+                    </button>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
         {running && currentLog && currentLog.message !== modelRetryStatus?.message ? (
           <div className={`chat-action-log ${currentLog.level}`} role="status" aria-label="Current action">
             <span className="chat-action-dot" aria-hidden="true" />

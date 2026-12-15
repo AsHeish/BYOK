@@ -7,6 +7,7 @@ import type {
   AgentSettings,
   ModelUsageEvent,
   OpenAiApi,
+  ParallelWorkerSpec,
   RequirementStatus,
   RiskLevel,
   WaitCondition,
@@ -1488,6 +1489,12 @@ function normalizeAgentAction(value: unknown): AgentAction[] {
       getString(value.tab_alias) ||
       getString(value.alias) ||
       getString(value.tab),
+    parallelTasks: normalizeParallelTasks(
+      value.parallelTasks ||
+        value.parallel_tasks ||
+        value.workers ||
+        value.tasks,
+    ),
     direction: normalizeDirection(value.direction),
     outcome: normalizeOutcome(value.outcome),
     waitCondition: normalizeWaitCondition(
@@ -1533,7 +1540,53 @@ function normalizeAgentAction(value: unknown): AgentAction[] {
     return [];
   }
 
+  if (action.type === "run_parallel" && !action.parallelTasks?.length) {
+    return [];
+  }
+
   return [action];
+}
+
+function normalizeParallelTasks(
+  value: unknown,
+): ParallelWorkerSpec[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+
+  const tasks = value
+    .map((entry): ParallelWorkerSpec | undefined => {
+      if (!isRecord(entry)) {
+        return undefined;
+      }
+      const url = getString(entry.url);
+      const goal =
+        getString(entry.goal) ||
+        getString(entry.task) ||
+        getString(entry.instruction);
+      if (!url || !goal) {
+        return undefined;
+      }
+      const maxSteps =
+        getNumber(entry.maxSteps) || getNumber(entry.max_steps);
+      const closeOnFinish =
+        typeof entry.closeOnFinish === "boolean"
+          ? entry.closeOnFinish
+          : typeof entry.close_on_finish === "boolean"
+            ? entry.close_on_finish
+            : undefined;
+      return {
+        url,
+        goal,
+        label: getString(entry.label) || getString(entry.name),
+        ...(maxSteps ? { maxSteps } : {}),
+        ...(closeOnFinish !== undefined ? { closeOnFinish } : {}),
+      };
+    })
+    .filter((entry): entry is ParallelWorkerSpec => Boolean(entry))
+    .slice(0, 12);
+
+  return tasks.length ? tasks : undefined;
 }
 
 function normalizeActionType(type: string): AgentAction["type"] | undefined {
@@ -1598,6 +1651,11 @@ function normalizeActionType(type: string): AgentAction["type"] | undefined {
     activate_tab: "switch_tab",
     select_tab: "switch_tab",
     close_tab: "close_tab",
+    run_parallel: "run_parallel",
+    parallel: "run_parallel",
+    parallel_tabs: "run_parallel",
+    run_parallel_tabs: "run_parallel",
+    spawn_workers: "run_parallel",
     wait_for: "wait_for",
     wait_until: "wait_for",
     extract: "extract",

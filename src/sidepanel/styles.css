@@ -733,6 +733,101 @@ summary:focus-visible {
   white-space: nowrap;
 }
 
+.worker-pill-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 2px 2px;
+}
+
+.worker-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-raised);
+  color: var(--text-subtle);
+  font-size: 11px;
+  overflow: hidden;
+}
+
+.worker-pill-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 9px;
+  background: transparent;
+  color: inherit;
+}
+
+.worker-pill-main:disabled {
+  cursor: default;
+  opacity: 1;
+}
+
+.worker-pill-main:not(:disabled):hover {
+  background: var(--surface-soft);
+}
+
+.worker-pill-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 999px;
+  background: var(--text-muted);
+}
+
+.worker-pill.is-running .worker-pill-dot {
+  background: var(--info);
+}
+
+.worker-pill.is-completed .worker-pill-dot {
+  background: var(--accent);
+}
+
+.worker-pill.is-failed .worker-pill-dot,
+.worker-pill.is-stopped .worker-pill-dot {
+  background: var(--danger);
+}
+
+.worker-pill-alias,
+.worker-pill-step {
+  flex: 0 0 auto;
+  font-family: "JetBrains Mono Variable", monospace;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.worker-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 130px;
+}
+
+.worker-pill-stop {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin-right: 3px;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.worker-pill-stop:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.worker-pill-stop svg {
+  width: 12px;
+  height: 12px;
+}
+
 .chat-suggestions {
   display: flex;
   flex: 0 0 auto;

@@ -2,6 +2,11 @@ import type { AgentSettings, OpenAiApi } from "./types";
 
 export const MIN_REQUEST_TIMEOUT_SECONDS = 10;
 export const MAX_REQUEST_TIMEOUT_SECONDS = 300;
+export const DEFAULT_MAX_PARALLEL_TABS = 3;
+export const MIN_PARALLEL_TABS = 1;
+export const MAX_PARALLEL_TABS = 5;
+export const DEFAULT_WORKER_MAX_STEPS = 12;
+export const MAX_WORKER_MAX_STEPS = 25;
 export const JEV_MODEL = "jev-1.13.0";
 
 export const DEFAULT_SETTINGS: AgentSettings = {
@@ -12,6 +17,7 @@ export const DEFAULT_SETTINGS: AgentSettings = {
   maxSteps: 60,
   observationTokenLimit: 4000,
   maxActionsPerResponse: 10,
+  maxParallelTabs: DEFAULT_MAX_PARALLEL_TABS,
   requestTimeoutSeconds: 60,
   promptCacheMode: "auto",
   disableThinking: false,
@@ -72,4 +78,9 @@ export function normalizePositiveInteger(
   return Number.isFinite(numericValue) && numericValue >= 1
     ? Math.floor(numericValue)
     : fallback;
+}
+
+export function clampMaxParallelTabs(value: unknown): number {
+  const normalized = normalizePositiveInteger(value, DEFAULT_MAX_PARALLEL_TABS);
+  return Math.min(Math.max(normalized, MIN_PARALLEL_TABS), MAX_PARALLEL_TABS);
 }

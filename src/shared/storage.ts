@@ -1,4 +1,5 @@
 import {
+  clampMaxParallelTabs,
   DEFAULT_CHAT_SUGGESTIONS,
   DEFAULT_SETTINGS,
   MAX_CHAT_MESSAGES,
@@ -139,6 +140,7 @@ export async function loadSettings(): Promise<AgentSettings> {
       raw?.maxActionsPerResponse,
       DEFAULT_SETTINGS.maxActionsPerResponse!,
     ),
+    maxParallelTabs: clampMaxParallelTabs(raw?.maxParallelTabs),
     requestTimeoutSeconds: Math.min(
       Math.max(
         Number(
@@ -185,6 +187,7 @@ export async function saveSettings(settings: AgentSettings): Promise<void> {
         settings.maxActionsPerResponse,
         DEFAULT_SETTINGS.maxActionsPerResponse!,
       ),
+      maxParallelTabs: clampMaxParallelTabs(settings.maxParallelTabs),
       requestTimeoutSeconds: Math.min(
         Math.max(settings.requestTimeoutSeconds, MIN_REQUEST_TIMEOUT_SECONDS),
         MAX_REQUEST_TIMEOUT_SECONDS,
@@ -483,6 +486,7 @@ export function applyConfigurationProfile(
       profile.maxActionsPerResponse,
       DEFAULT_SETTINGS.maxActionsPerResponse!,
     ),
+    maxParallelTabs: clampMaxParallelTabs(profile.maxParallelTabs),
     requestTimeoutSeconds: profile.requestTimeoutSeconds,
     promptCacheMode: profile.promptCacheMode,
     disableThinking: profile.disableThinking === true,
@@ -528,6 +532,7 @@ function normalizeProfiles(value: unknown): AiConfigurationProfile[] {
           raw.maxActionsPerResponse,
           DEFAULT_SETTINGS.maxActionsPerResponse!,
         ),
+        maxParallelTabs: clampMaxParallelTabs(raw.maxParallelTabs),
         requestTimeoutSeconds: Math.min(
           Math.max(
             Number(
@@ -580,6 +585,7 @@ function createConfigurationProfile(
       settings.maxActionsPerResponse,
       DEFAULT_SETTINGS.maxActionsPerResponse!,
     ),
+    maxParallelTabs: clampMaxParallelTabs(settings.maxParallelTabs),
     requestTimeoutSeconds: Math.min(
       Math.max(settings.requestTimeoutSeconds, MIN_REQUEST_TIMEOUT_SECONDS),
       MAX_REQUEST_TIMEOUT_SECONDS,

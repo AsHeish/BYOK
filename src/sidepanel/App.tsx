@@ -24,6 +24,7 @@ import type {
   AgentUsageSnapshot,
   BackgroundToSidePanelMessage,
   ModelRetryStatus,
+  ParallelWorkerStatus,
   RunReport,
   SidePanelToBackgroundMessage
 } from "../shared/types";
@@ -47,6 +48,7 @@ export function App() {
   const [running, setRunning] = useState(false);
   const [waitingForModel, setWaitingForModel] = useState(false);
   const [modelRetryStatus, setModelRetryStatus] = useState<ModelRetryStatus>();
+  const [workers, setWorkers] = useState<ParallelWorkerStatus[]>([]);
   const [notice, setNotice] = useState<string | undefined>();
 
   useEffect(() => connectModelTransport(), []);
@@ -62,6 +64,7 @@ export function App() {
         setLogs(filterHiddenActionLogs(state.logs));
         setChatMessages(state.chatMessages || []);
         setUsage(state.usage || createEmptyUsageSnapshot());
+        setWorkers(state.workers || []);
       }
     });
 
@@ -82,6 +85,7 @@ export function App() {
         if (!message.running) {
           setWaitingForModel(false);
           setModelRetryStatus(undefined);
+          setWorkers([]);
         }
       }
       if (message.type === "AGENT_MODEL_STATUS") {
@@ -89,6 +93,9 @@ export function App() {
       }
       if (message.type === "AGENT_MODEL_RETRY_STATUS") {
         setModelRetryStatus(message.status || undefined);
+      }
+      if (message.type === "AGENT_WORKERS_UPDATE") {
+        setWorkers(message.workers || []);
       }
       if (message.type === "USAGE_UPDATE") {
         setUsage(message.usage);
@@ -124,6 +131,7 @@ export function App() {
           setLogs(filterHiddenActionLogs(state.logs));
           setChatMessages(state.chatMessages || []);
           setUsage(state.usage || createEmptyUsageSnapshot());
+          setWorkers(state.workers || []);
           if (!state.running) {
             setRunning(false);
           }
@@ -181,6 +189,14 @@ export function App() {
 
   async function handleStop() {
     await sendBackgroundMessage({ type: "SIDEPANEL_STOP_TASK" });
+  }
+
+  async function handleStopWorker(workerId: string) {
+    await sendBackgroundMessage({ type: "SIDEPANEL_STOP_WORKER", workerId });
+  }
+
+  async function handleFocusWorkerTab(tabId: number) {
+    await sendBackgroundMessage({ type: "SIDEPANEL_FOCUS_TAB", tabId });
   }
 
   async function handleTestConnection(candidateSettings: AgentSettings, target?: "jev"): Promise<{ latencyMs: number }> {
@@ -275,6 +291,7 @@ export function App() {
           <ChatPanel
             messages={chatMessages}
             currentLog={logs[logs.length - 1]}
+            workers={workers}
             running={running}
             waitingForModel={waitingForModel}
             modelRetryStatus={modelRetryStatus}
@@ -285,6 +302,8 @@ export function App() {
             onSend={handleChat}
             onRerun={handleChat}
             onStop={handleStop}
+            onStopWorker={handleStopWorker}
+            onFocusWorkerTab={handleFocusWorkerTab}
             onClear={handleClearChat}
           />
         ) : view === "history" ? (
@@ -333,6 +352,7 @@ function isAgentState(value: unknown): value is {
   logs: AgentLogEntry[];
   chatMessages?: AgentChatMessage[];
   usage?: AgentUsageSnapshot;
+  workers?: ParallelWorkerStatus[];
 } {
   return value !== null && typeof value === "object" && "running" in value && "logs" in value;
 }

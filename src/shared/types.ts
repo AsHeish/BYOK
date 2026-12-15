@@ -34,6 +34,7 @@ export interface AgentSettings {
   maxSteps: number;
   observationTokenLimit?: number;
   maxActionsPerResponse?: number;
+  maxParallelTabs?: number;
   requestTimeoutSeconds: number;
   promptCacheMode: PromptCacheMode;
   disableThinking?: boolean;
@@ -56,6 +57,7 @@ export interface AiConfigurationProfile {
   maxSteps: number;
   observationTokenLimit?: number;
   maxActionsPerResponse?: number;
+  maxParallelTabs?: number;
   requestTimeoutSeconds: number;
   promptCacheMode: PromptCacheMode;
   disableThinking?: boolean;
@@ -91,10 +93,41 @@ export type AgentActionType =
   | "open_tab"
   | "switch_tab"
   | "close_tab"
+  | "run_parallel"
   | "wait_for"
   | "extract"
   | "ask_user"
   | "done";
+
+export interface ParallelWorkerSpec {
+  url: string;
+  goal: string;
+  label?: string;
+  maxSteps?: number;
+  closeOnFinish?: boolean;
+}
+
+export type ParallelWorkerState =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "stopped";
+
+export interface ParallelWorkerStatus {
+  id: string;
+  tabAlias?: string;
+  tabId?: number;
+  label: string;
+  url: string;
+  status: ParallelWorkerState;
+  step: number;
+  maxSteps: number;
+  lastMessage?: string;
+  error?: string;
+  startedAt?: number;
+  endedAt?: number;
+}
 
 export interface AgentDragPair {
   elementId: string;
@@ -123,6 +156,7 @@ export interface AgentAction {
   key?: "Tab" | "Shift+Tab" | "PageUp" | "PageDown";
   url?: string;
   tabAlias?: string;
+  parallelTasks?: ParallelWorkerSpec[];
   direction?: "up" | "down" | "left" | "right";
   outcome?: "completed" | "partial";
   waitCondition?: WaitCondition;
@@ -432,6 +466,8 @@ export type SidePanelToBackgroundMessage =
       target?: "jev";
     }
   | { type: "SIDEPANEL_STOP_TASK" }
+  | { type: "SIDEPANEL_STOP_WORKER"; workerId: string }
+  | { type: "SIDEPANEL_FOCUS_TAB"; tabId: number }
   | { type: "SIDEPANEL_CLEAR_CHAT" }
   | { type: "SIDEPANEL_GET_STATE" };
 
@@ -442,6 +478,7 @@ export type BackgroundToSidePanelMessage =
   | { type: "AGENT_STATUS"; running: boolean; taskId?: string }
   | { type: "AGENT_MODEL_STATUS"; waiting: boolean }
   | { type: "AGENT_MODEL_RETRY_STATUS"; status: ModelRetryStatus | null }
+  | { type: "AGENT_WORKERS_UPDATE"; workers: ParallelWorkerStatus[] }
   | { type: "USAGE_UPDATE"; usage: AgentUsageSnapshot };
 
 export type BackgroundToContentMessage =

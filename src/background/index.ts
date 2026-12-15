@@ -52,6 +52,11 @@ import {
 } from "./wait";
 import { getTabIdsForGrouping } from "./tabGrouping";
 import {
+  startParallelWorkerBatch,
+  type ParallelWorkerBatchController,
+  type ParallelWorkerOutcome,
+} from "./parallelWorkers";
+import {
   buildContextualChatInstruction,
   buildContinuationInstruction,
   getChatResponseTimeMs,
@@ -93,6 +98,7 @@ import type {
   ModelRetryStatus,
   ModelUsageEvent,
   PageObservation,
+  ParallelWorkerStatus,
   RunFinding,
   RunReport,
   RunRequirement,
@@ -122,6 +128,8 @@ interface RunningSession {
   stopped: boolean;
   runPersistenceEnabled: boolean;
   abortSignal: AbortSignal;
+  activeParallelBatch?: ParallelWorkerBatchController;
+  parallelWorkers: ParallelWorkerStatus[];
 }
 
 type AgentTabOrigin = "seed" | "agent" | "popup";
@@ -225,6 +233,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   }
 
   const closedTab = runningSession.tabs.find((tab) => tab.tabId === tabId);
+  runningSession.activeParallelBatch?.stopWorkerByTabId(
+    tabId,
+    `Tracked tab ${closedTab?.alias || tabId} was closed.`,
+  );
   runningSession.tabs = runningSession.tabs.filter(
     (tab) => tab.tabId !== tabId,
   );
@@ -331,6 +343,25 @@ async function handleRuntimeMessage(
       stopCurrentTask("Stopped by user.", "stopped");
       return { ok: true };
 
+    case "SIDEPANEL_STOP_WORKER":
+      if (runningSession?.activeParallelBatch?.stopWorker(message.workerId)) {
+        appendLog("warning", `Stopped parallel worker ${message.workerId}.`);
+        return { ok: true };
+      }
+      return { ok: false, error: "Worker is not active." };
+
+    case "SIDEPANEL_FOCUS_TAB": {
+      const session = runningSession;
+      if (!session || !session.tabs.some((tab) => tab.tabId === message.tabId)) {
+        return { ok: false, error: "Tab is not owned by the current agent run." };
+      }
+      await chrome.tabs.update(message.tabId, { active: true });
+      if (typeof session.windowId === "number") {
+        await chrome.windows.update(session.windowId, { focused: true });
+      }
+      return { ok: true };
+    }
+
     case "SIDEPANEL_CLEAR_CHAT":
       chatMessages = [];
       pendingChatContinuation = undefined;
@@ -350,6 +381,7 @@ async function handleRuntimeMessage(
         logs: logs.filter((entry) => !isHiddenActionLog(entry.message)),
         chatMessages,
         usage: usageSnapshot,
+        workers: runningSession?.parallelWorkers || [],
       };
 
     default:
@@ -823,6 +855,8 @@ async function startTask(
     reportTaskError(taskId, message, formatModelErrorDetails(error));
   } finally {
     if (runningSession?.taskId === taskId) {
+        runningSession.parallelWorkers = [];
+        emitWorkers([]);
       await persistRunReport(runningSession.run);
       runningSession = undefined;
       emitStatus();
@@ -1218,6 +1252,39 @@ async function handlePlannedActions(
     };
   }
 
+  if (
+    actions.length > 1 &&
+    actions.every((action) => action.type === "open_tab")
+  ) {
+    const session = runningSession;
+    if (!session || session.taskId !== taskId) {
+      return {
+        ok: true,
+        message: "Stopped by user.",
+        shouldStop: true,
+        completedActions,
+      };
+    }
+    const batchResult = await openTrackedTabsInParallel(session, actions);
+    for (let index = 0; index < batchResult.results.length; index += 1) {
+      const entry = batchResult.results[index];
+      if (entry.ok) {
+        completedActions.push(
+          formatCompletedAction(index, actions[index], entry.message, "done"),
+        );
+        recordActionEvidence(session, actions[index], entry.message, undefined);
+      }
+    }
+    return {
+      ok: batchResult.ok,
+      recoverable: batchResult.recoverable,
+      message: batchResult.message,
+      shouldStop: isStopped(taskId),
+      completedActions,
+      lastObservation: batchResult.lastObservation,
+    };
+  }
+
   for (let index = 0; index < actions.length; index += 1) {
     if (isStopped(taskId)) {
       return {
@@ -1529,6 +1596,17 @@ async function handleSingleAction(
       recoverable: result.recoverable,
       completedActions: [],
       lastObservation: result.observation,
+    };
+  }
+
+  if (action.type === "run_parallel") {
+    const result = await executeRunParallel(session, action, taskId);
+    return {
+      ok: result.ok,
+      message: result.message,
+      shouldStop: isStopped(taskId),
+      recoverable: result.recoverable,
+      completedActions: [],
     };
   }
 
@@ -1889,6 +1967,7 @@ function createRunningSession(
     stopped: false,
     runPersistenceEnabled,
     abortSignal,
+    parallelWorkers: [],
   };
 }
 
@@ -2218,7 +2297,7 @@ async function openTrackedTab(
 
   let parsed: URL;
   try {
-    parsed = new URL(url);
+    parsed = new URL(url, findTrackedTab(session)?.url);
   } catch {
     return {
       ok: false,
@@ -3511,6 +3590,418 @@ function emitUsage(): void {
   } satisfies BackgroundToSidePanelMessage);
 }
 
+function emitWorkers(workers: ParallelWorkerStatus[]): void {
+  notifySidePanel({
+    type: "AGENT_WORKERS_UPDATE",
+    workers,
+  } satisfies BackgroundToSidePanelMessage);
+}
+
+async function executeRunParallel(
+  session: RunningSession,
+  action: AgentAction,
+  taskId: string,
+): Promise<{ ok: boolean; message: string; recoverable?: boolean }> {
+  const specs = action.parallelTasks || [];
+  if (specs.length === 0) {
+    return {
+      ok: false,
+      recoverable: true,
+      message: "run_parallel requires at least one parallel task.",
+    };
+  }
+
+  const batch = startParallelWorkerBatch(specs, {
+    parentTask: session.instruction,
+    settings: session.settings,
+    parentSignal: session.abortSignal,
+    openWorkerTab: (url) => openBackgroundWorkerTab(session, url),
+    closeWorkerTab: (tabId) => closeBackgroundWorkerTab(session, tabId),
+    isWorkerTabOwned: (tabId) => isWorkerTabStillOwned(session, tabId),
+    observeTab: (tabId) => observePage(tabId),
+    readTabDocument: (tabId) => readPageDocument(tabId),
+    executeTabAction: (tabId, tabAlias, workerAction, workerSignal) =>
+      executeWorkerTabAction(session, tabId, tabAlias, workerAction, workerSignal),
+    requestModel: async (messages, workerSignal) => {
+      const result = await requestModelStep(
+        session.settings,
+        messages,
+        workerSignal,
+      );
+      recordUsageEvent(result.usage, session.settings);
+      return result.response;
+    },
+    recordFinding: ({ tabAlias, label, url, text }) => {
+      recordFinding(session, {
+        id: createId("finding"),
+        tabAlias,
+        label,
+        url,
+        text,
+        createdAt: Date.now(),
+      });
+    },
+    recordActionEvidence: ({ tabAlias, url, action: workerAction, message, target }) => {
+      const detail = formatEvidenceTarget(workerAction, target);
+      session.run.evidence = [
+        ...session.run.evidence,
+        {
+          id: createId("evidence"),
+          kind: "action",
+          summary: `${formatAction(workerAction)}${detail ? ` [${detail}]` : ""}: ${message}`,
+          tabAlias,
+          url,
+          createdAt: Date.now(),
+        },
+      ];
+      touchRun(session.run);
+      queueRunReportSave(session.run);
+    },
+    recordObservationEvidence: ({ tabAlias, observation }) => {
+      session.run.evidence = [
+        ...session.run.evidence,
+        {
+          id: createId("evidence"),
+          kind: "observation",
+          summary: `Observed ${observation.title || observation.url}`,
+          tabAlias,
+          url: observation.url,
+          createdAt: Date.now(),
+        },
+      ];
+      touchRun(session.run);
+    },
+    onLog: (level, message) => appendLog(level, message),
+    onWorkersChange: (workers) => {
+      if (runningSession?.taskId === taskId) {
+        session.parallelWorkers = workers;
+        emitWorkers(workers);
+      }
+    },
+    sleep,
+  });
+
+  session.activeParallelBatch = batch;
+  try {
+    const outcomes = await batch.promise;
+    return formatParallelBatchOutcome(outcomes);
+  } finally {
+    if (session.activeParallelBatch === batch) {
+      session.activeParallelBatch = undefined;
+    }
+    if (runningSession?.taskId === taskId) {
+      session.parallelWorkers = [];
+      emitWorkers([]);
+    }
+  }
+}
+
+async function openTrackedTabsInParallel(
+  session: RunningSession,
+  actions: AgentAction[],
+): Promise<{
+  ok: boolean;
+  recoverable?: boolean;
+  message: string;
+  results: ContentActionResult[];
+  lastObservation?: PageObservation;
+}> {
+  const results = await Promise.all(
+    actions.map(async (action, index): Promise<ContentActionResult> => {
+      const isLast = index === actions.length - 1;
+      const opened = await openBackgroundWorkerTab(session, action.url || "", {
+        activate: isLast,
+      });
+      if (!opened.ok) {
+        return {
+          ok: false,
+          recoverable: true,
+          message: opened.message,
+        };
+      }
+      if (isLast) {
+        const tracked = session.tabs.find(
+          (tab) => tab.tabId === opened.tab.tabId,
+        );
+        if (tracked) {
+          setActiveTrackedTab(session, tracked);
+        }
+      }
+      return {
+        ok: true,
+        message: `Opened ${opened.tab.tabAlias} in the agent tab group: ${action.url}.`,
+      };
+    }),
+  );
+
+  const succeeded = results.filter((entry) => entry.ok).length;
+  const lastObservation = await observePageSafely(session.activeTabId);
+  return {
+    ok: succeeded > 0,
+    recoverable: succeeded === 0,
+    message: results
+      .map((entry, index) => formatActionResult(index, results.length, entry.message))
+      .join(" "),
+    results,
+    lastObservation,
+  };
+}
+
+async function openBackgroundWorkerTab(
+  session: RunningSession,
+  url: string,
+  options?: { activate?: boolean },
+): Promise<
+  | { ok: true; tab: { tabId: number; tabAlias: string } }
+  | { ok: false; message: string }
+> {
+  let parsed: URL;
+  try {
+    parsed = new URL(url, findTrackedTab(session)?.url);
+  } catch {
+    return { ok: false, message: `Invalid parallel worker URL: ${url}` };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, message: "Parallel workers only support http(s) URLs." };
+  }
+  if (session.tabs.length >= MAX_TRACKED_TABS) {
+    return {
+      ok: false,
+      message: `Tab limit (${MAX_TRACKED_TABS}) reached; could not open ${parsed.toString()}.`,
+    };
+  }
+
+  const activeTab = findTrackedTab(session);
+  const created = await chrome.tabs.create({
+    url: parsed.toString(),
+    active: options?.activate === true,
+    windowId: session.windowId ?? activeTab?.windowId,
+  });
+  if (typeof created.id !== "number") {
+    return { ok: false, message: "Chrome did not return a tab id for the worker tab." };
+  }
+
+  if (session.tabs.length >= MAX_TRACKED_TABS) {
+    try {
+      await chrome.tabs.remove(created.id);
+    } catch {
+      // Tab may already be closed.
+    }
+    return {
+      ok: false,
+      message: `Tab limit (${MAX_TRACKED_TABS}) reached; could not open ${parsed.toString()}.`,
+    };
+  }
+
+  const trackedTab = addTrackedTab(
+    session,
+    { ...created, url: created.url || parsed.toString() },
+    "agent",
+  );
+  if (options?.activate) {
+    setActiveTrackedTab(session, trackedTab);
+  }
+  if (!(await ensureSessionTabGroup(session, [trackedTab.tabId]))) {
+    session.tabs = session.tabs.filter((tab) => tab.tabId !== trackedTab.tabId);
+    try {
+      await chrome.tabs.remove(trackedTab.tabId);
+    } catch {
+      // Tab may already be closed.
+    }
+    return {
+      ok: false,
+      message:
+        "Could not add worker tab to the AI Agent tab group, so the tab was closed.",
+    };
+  }
+
+  await waitForTabToSettle(trackedTab.tabId);
+  return {
+    ok: true,
+    tab: { tabId: trackedTab.tabId, tabAlias: trackedTab.alias },
+  };
+}
+
+async function closeBackgroundWorkerTab(
+  session: RunningSession,
+  tabId: number,
+): Promise<void> {
+  if (!session.tabs.some((tab) => tab.tabId === tabId)) {
+    return;
+  }
+  if (session.tabs.length <= 1 || session.activeTabId === tabId) {
+    return;
+  }
+  session.tabs = session.tabs.filter((tab) => tab.tabId !== tabId);
+  try {
+    await chrome.tabs.remove(tabId);
+  } catch {
+    // Tab may already be closed.
+  }
+}
+
+async function isWorkerTabStillOwned(
+  session: RunningSession,
+  tabId: number,
+): Promise<boolean> {
+  if (!session.tabs.some((tab) => tab.tabId === tabId)) {
+    return false;
+  }
+  const tab = await getTabSafely(tabId);
+  if (!tab?.id || hasLeftAgentTabGroup(session, tab)) {
+    session.tabs = session.tabs.filter((entry) => entry.tabId !== tabId);
+    return false;
+  }
+  return true;
+}
+
+async function executeWorkerTabAction(
+  session: RunningSession,
+  tabId: number,
+  tabAlias: string,
+  action: AgentAction,
+  signal: AbortSignal,
+): Promise<{ ok: boolean; message: string; recoverable?: boolean; observation?: PageObservation }> {
+  assertOwnedTabId(session, tabId);
+
+  if (action.type === "go_back") {
+    return goBackInTab(tabId);
+  }
+  if (action.type === "go_forward") {
+    const before = await getTabSafely(tabId);
+    try {
+      await chrome.tabs.goForward(tabId);
+    } catch (error) {
+      return {
+        ok: false,
+        recoverable: true,
+        message: `Could not go forward: ${getErrorMessage(error)}`,
+      };
+    }
+    await waitForTabToSettle(tabId, before?.url);
+    return {
+      ok: true,
+      message: `Went forward in ${tabAlias}.`,
+      observation: await observePageSafely(tabId),
+    };
+  }
+  if (action.type === "reload") {
+    await chrome.tabs.reload(tabId);
+    await waitForTabToSettle(tabId);
+    return {
+      ok: true,
+      message: `Reloaded ${tabAlias}.`,
+      observation: await observePageSafely(tabId),
+    };
+  }
+  if (action.type === "summarize_page") {
+    const observation = await observePage(tabId);
+    const document = await readPageDocument(tabId);
+    const pageText = truncateForSummary(document.markdown || observation.text);
+    if (!pageText.trim()) {
+      return {
+        ok: false,
+        recoverable: true,
+        observation,
+        message: "No readable page text was available to summarize.",
+      };
+    }
+    const summary = await summarizeTextWithModel({
+      settings: session.settings,
+      title: document.title || observation.title || observation.url,
+      sourceLabel: document.url,
+      text: pageText,
+      instruction: action.text || "Summarize this web page clearly and concisely.",
+      signal,
+    });
+    recordFinding(session, {
+      id: createId("finding"),
+      tabAlias,
+      label: observation.title || observation.url,
+      url: observation.url,
+      text: summary,
+      createdAt: Date.now(),
+    });
+    return {
+      ok: true,
+      observation,
+      message: `Summarized ${document.title || observation.title || observation.url}.`,
+    };
+  }
+  if (action.type === "wait_for") {
+    const condition = action.waitCondition;
+    if (!condition) {
+      return { ok: false, recoverable: true, message: "wait_for requires waitCondition." };
+    }
+    const timeoutMs = Math.min(
+      Math.max(action.timeoutMs || DEFAULT_WAIT_TIMEOUT_MS, 250),
+      MAX_WAIT_TIMEOUT_MS,
+    );
+    const tabBefore = await getTabSafely(tabId);
+    const baselineUrl = action.url || tabBefore?.url;
+    const startedAt = Date.now();
+    let previousSignature: string | undefined;
+    let stableSamples = 0;
+    while (Date.now() - startedAt < timeoutMs) {
+      if (signal.aborted) {
+        return { ok: true, message: "Wait stopped by user." };
+      }
+      const check = await checkWaitConditionSafely(tabId, {
+        condition,
+        text: action.text,
+        elementId: action.elementId,
+        baselineUrl,
+      });
+      if (check) {
+        let matched = check.matched;
+        if (condition === "dom_stable") {
+          const progress = advanceDomStability(
+            previousSignature,
+            stableSamples,
+            check.signature,
+            check.readyState,
+            DOM_STABLE_SAMPLE_COUNT,
+          );
+          stableSamples = progress.stableSamples;
+          previousSignature = progress.signature;
+          matched = progress.matched;
+        }
+        if (matched) {
+          return {
+            ok: true,
+            message: `Wait condition ${condition} met after ${Date.now() - startedAt}ms.`,
+            observation: await observePageSafely(tabId),
+          };
+        }
+      }
+      await sleep(WAIT_POLL_INTERVAL_MS);
+    }
+    return {
+      ok: false,
+      recoverable: true,
+      message: `Timed out after ${timeoutMs}ms waiting for ${condition}.`,
+      observation: await observePageSafely(tabId),
+    };
+  }
+
+  return executeAction(tabId, action);
+}
+
+function formatParallelBatchOutcome(
+  outcomes: ParallelWorkerOutcome[],
+): { ok: boolean; message: string; recoverable?: boolean } {
+  const completed = outcomes.filter((item) => item.status === "completed").length;
+  const lines = outcomes.map(
+    (item, index) =>
+      `${index + 1}. [${item.tabAlias || "no-tab"}] ${item.label} (${item.status}): ${item.summary.slice(0, 320)}`,
+  );
+  return {
+    ok: completed > 0,
+    recoverable: completed === 0,
+    message: `Parallel batch finished (${completed}/${outcomes.length} completed):\n${lines.join("\n")}`,
+  };
+}
+
 function createEmptyUsageSnapshot(settings?: {
   provider: AgentUsageSnapshot["provider"];
   model: string;
@@ -3744,6 +4235,9 @@ function formatAction(action: AgentAction): string {
   if (action.type === "close_tab") {
     return `close ${action.tabAlias || "active tab"}`;
   }
+  if (action.type === "run_parallel") {
+    return `run ${action.parallelTasks?.length || 0} parallel tab workers`;
+  }
   if (action.type === "wait_for") {
     return `wait for ${action.waitCondition || "condition"}`;
   }
@@ -3890,6 +4384,7 @@ function getInterActionDelay(action: AgentAction): number {
 function shouldHaltBatchAfterAction(action: AgentAction): boolean {
   return (
     isNavigationLikeAction(action) ||
+    action.type === "run_parallel" ||
     action.type === "wait_for" ||
     action.type === "read_page" ||
     action.type === "inspect_screenshot"
