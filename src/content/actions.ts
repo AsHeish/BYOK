@@ -419,8 +419,8 @@ async function dragMultipleElementsToTargets(
 }
 
 async function uploadStagedFile(elementId: string | undefined, fileId: string | undefined): Promise<ContentActionResult> {
-  const stagedFile = await loadStagedUploadFile();
-  if (!stagedFile) {
+  const stagedFiles = await loadStagedUploadFiles();
+  if (stagedFiles.length === 0) {
     return {
       ok: false,
       recoverable: true,
@@ -428,11 +428,15 @@ async function uploadStagedFile(elementId: string | undefined, fileId: string | 
     };
   }
 
-  if (fileId && stagedFile.id !== fileId) {
+  const stagedFile = fileId
+    ? stagedFiles.find((file) => file.id === fileId)
+    : stagedFiles[0];
+  if (!stagedFile) {
+    const available = stagedFiles.map((f) => `${f.id} (${f.name})`).join(", ");
     return {
       ok: false,
       recoverable: true,
-      message: `The requested staged file ${fileId} is not available. Current staged file is ${stagedFile.id} (${stagedFile.name}).`
+      message: `The requested staged file ${fileId} is not available. Current staged files: ${available}.`
     };
   }
 
@@ -1682,21 +1686,35 @@ function isLabelElement(element: Element): element is HTMLLabelElement {
   return isElementInstance<HTMLLabelElement>(element, "HTMLLabelElement");
 }
 
-async function loadStagedUploadFile(): Promise<StagedUploadFile | undefined> {
-  const stored = await chrome.storage.local.get(STAGED_UPLOAD_FILE_KEY);
-  const raw = stored[STAGED_UPLOAD_FILE_KEY] as Partial<StagedUploadFile> | undefined;
-  if (!raw || !raw.id || !raw.name || !raw.dataUrl?.startsWith("data:")) {
-    return undefined;
-  }
+const STAGED_UPLOAD_FILES_KEY = "byokAgentStagedUploadFiles";
 
-  return {
-    id: String(raw.id),
-    name: String(raw.name),
-    type: String(raw.type || "application/octet-stream"),
-    size: Number(raw.size || 0),
-    dataUrl: String(raw.dataUrl),
-    createdAt: Number(raw.createdAt || Date.now())
+async function loadStagedUploadFiles(): Promise<StagedUploadFile[]> {
+  const [multiStored, singleStored] = await Promise.all([
+    chrome.storage.local.get(STAGED_UPLOAD_FILES_KEY),
+    chrome.storage.local.get(STAGED_UPLOAD_FILE_KEY),
+  ]);
+  const parseEntry = (raw: Partial<StagedUploadFile> | undefined): StagedUploadFile | undefined => {
+    if (!raw || !raw.id || !raw.name || !raw.dataUrl?.startsWith("data:")) {
+      return undefined;
+    }
+    return {
+      id: String(raw.id),
+      name: String(raw.name),
+      type: String(raw.type || "application/octet-stream"),
+      size: Number(raw.size || 0),
+      dataUrl: String(raw.dataUrl),
+      createdAt: Number(raw.createdAt || Date.now()),
+    };
   };
+  const rawList = multiStored[STAGED_UPLOAD_FILES_KEY];
+  if (Array.isArray(rawList)) {
+    const parsed = rawList
+      .map((entry) => parseEntry(entry as Partial<StagedUploadFile>))
+      .filter((entry): entry is StagedUploadFile => Boolean(entry));
+    if (parsed.length > 0) return parsed;
+  }
+  const single = parseEntry(singleStored[STAGED_UPLOAD_FILE_KEY] as Partial<StagedUploadFile> | undefined);
+  return single ? [single] : [];
 }
 
 function stagedFileToBrowserFile(stagedFile: StagedUploadFile): File {

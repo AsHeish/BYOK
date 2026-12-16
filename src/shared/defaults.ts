@@ -28,17 +28,57 @@ export const DEFAULT_SETTINGS: AgentSettings = {
 
 export const PROVIDER_DEFAULT_BASE_URLS = {
   openai: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com/v1",
   gemini: "https://generativelanguage.googleapis.com/v1beta/openai",
   groq: "https://api.groq.com/openai/v1",
+  ollama: "http://localhost:11434/v1",
+  lmstudio: "http://localhost:1234/v1",
   custom: "",
 } as const;
 
 export const PROVIDER_DEFAULT_MODELS = {
   openai: "gpt-4o-mini",
+  anthropic: "claude-sonnet-4-20250514",
   gemini: "gemini-2.0-flash",
   groq: "llama-3.3-70b-versatile",
+  ollama: "llama3.2",
+  lmstudio: "local-model",
   custom: "",
 } as const;
+
+export function isLocalProvider(provider: AgentSettings["provider"]): boolean {
+  return provider === "ollama" || provider === "lmstudio";
+}
+
+export function isProviderKeyOptional(
+  settings: Pick<AgentSettings, "provider" | "apiBaseUrl">,
+): boolean {
+  if (isLocalProvider(settings.provider)) return true;
+  try {
+    const host = new URL(settings.apiBaseUrl).hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
+export function hasRequiredCredentials(
+  settings: Pick<AgentSettings, "provider" | "apiBaseUrl" | "apiKey" | "model">,
+): boolean {
+  if (!settings.apiBaseUrl.trim()) return false;
+  if (isProviderKeyOptional(settings)) return true;
+  return settings.apiKey.trim().length > 0;
+}
+
+export function resolveRoleSettings(
+  settings: AgentSettings,
+  role: "navigation" | "synthesis",
+): AgentSettings {
+  if (role === "synthesis" && settings.synthesisModel?.trim()) {
+    return { ...settings, model: settings.synthesisModel.trim() };
+  }
+  return settings;
+}
 
 // OpenAI's explicit choice wins; otherwise an explicit URL path, then api.openai.com -> Responses.
 export function resolveModelApi(
@@ -56,6 +96,9 @@ export function resolveModelApi(
   if (url.pathname.endsWith("/responses")) return "responses";
   return url.hostname.toLowerCase() === "api.openai.com" ? "responses" : "chat";
 }
+
+export const MAX_STAGED_FILES = 6;
+export const MAX_CHAT_THREADS = 20;
 
 export const MAX_PAGE_TEXT_CHARS = 10000;
 export const MAX_DOM_ELEMENTS = 80;

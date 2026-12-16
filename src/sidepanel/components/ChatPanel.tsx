@@ -1,19 +1,67 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { Bot, ChevronDown, ChevronUp, Info, Pencil, Plus, RotateCcw, Send, Sparkles, Square, Trash2, User, X } from "lucide-react";
-import { DEFAULT_CHAT_SUGGESTIONS, MAX_CHAT_SUGGESTIONS, MAX_CHAT_SUGGESTION_CHARS } from "../../shared/defaults";
 import {
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from "react";
+import {
+  AtSign,
+  Bot,
+  ChevronDown,
+  ChevronUp,
+  Image as ImageIcon,
+  Info,
+  MessageSquarePlus,
+  Pencil,
+  Plus,
+  Quote,
+  RotateCcw,
+  Send,
+  Sparkles,
+  Square,
+  Trash2,
+  User,
+  X,
+} from "lucide-react";
+import {
+  DEFAULT_CHAT_SUGGESTIONS,
+  MAX_CHAT_SUGGESTIONS,
+  MAX_CHAT_SUGGESTION_CHARS,
+  MAX_STAGED_FILES,
+} from "../../shared/defaults";
+import { MAX_STAGED_UPLOAD_BYTES, formatFileSize } from "../../shared/fileData";
+import { createId } from "../../shared/ids";
+import {
+  addStagedUploadFile,
   loadChatSuggestions,
+  loadStagedUploadFiles,
   loadTaskDraft,
   resetChatSuggestions,
   saveChatSuggestions,
   saveTaskDraft,
 } from "../../shared/storage";
-import type { AgentChatMessage, AgentLogEntry, JevSettings, ModelRetryStatus, ParallelWorkerStatus } from "../../shared/types";
-import { FileStagingPanel } from "./FileStagingPanel";
+import type {
+  AgentChatAttachment,
+  AgentChatMessage,
+  AgentLogEntry,
+  ChatSendOptions,
+  ChatThread,
+  JevSettings,
+  ModelRetryStatus,
+  OpenTabInfo,
+  PageSelectionInfo,
+  ParallelWorkerStatus,
+  StagedUploadFile,
+} from "../../shared/types";
+import { FileStagingPanel, readFileAsDataUrl } from "./FileStagingPanel";
 import { Markdown } from "./Markdown";
 
 interface ChatPanelProps {
   messages: AgentChatMessage[];
+  threads?: ChatThread[];
+  activeThreadId?: string;
   currentLog?: AgentLogEntry;
   workers?: ParallelWorkerStatus[];
   running: boolean;
@@ -21,23 +69,76 @@ interface ChatPanelProps {
   modelRetryStatus?: ModelRetryStatus;
   disabled: boolean;
   model: string;
+  synthesisModel?: string;
   jevMode?: JevSettings["mode"];
   hasJevKey?: boolean;
-  onSend: (message: string) => Promise<void>;
-  onRerun: (message: string) => Promise<void>;
+  incomingSelection?: PageSelectionInfo;
+  incomingPrompt?: { id: string; prompt: string; selection?: PageSelectionInfo; autoSend?: boolean };
+  onClearIncomingSelection?: () => void;
+  onListOpenTabs?: () => Promise<OpenTabInfo[]>;
+  onGetPageSelection?: () => Promise<PageSelectionInfo | null>;
+  onSelectThread?: (threadId: string) => Promise<void>;
+  onCreateThread?: () => Promise<void>;
+  onRenameThread?: (threadId: string, title: string) => Promise<void>;
+  onDeleteThread?: (threadId: string) => Promise<void>;
+  onSend: (message: string, options?: ChatSendOptions) => Promise<void>;
+  onRerun: (message: string, options?: ChatSendOptions) => Promise<void>;
   onStop: () => Promise<void>;
   onStopWorker?: (workerId: string) => Promise<void>;
   onFocusWorkerTab?: (tabId: number) => Promise<void>;
   onClear: () => Promise<void>;
 }
 
-export function ChatPanel({ messages, currentLog, workers = [], running, waitingForModel, modelRetryStatus, disabled, model, jevMode = "off", hasJevKey = false, onSend, onRerun, onStop, onStopWorker, onFocusWorkerTab, onClear }: ChatPanelProps) {
+export function ChatPanel({
+  messages,
+  threads = [],
+  activeThreadId,
+  currentLog,
+  workers = [],
+  running,
+  waitingForModel,
+  modelRetryStatus,
+  disabled,
+  model,
+  synthesisModel,
+  jevMode = "off",
+  hasJevKey = false,
+  incomingSelection,
+  incomingPrompt,
+  onClearIncomingSelection,
+  onListOpenTabs,
+  onGetPageSelection,
+  onSelectThread,
+  onCreateThread,
+  onRenameThread,
+  onDeleteThread,
+  onSend,
+  onRerun,
+  onStop,
+  onStopWorker,
+  onFocusWorkerTab,
+  onClear,
+}: ChatPanelProps) {
   const jevActive = jevMode !== "off" && hasJevKey;
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
+  const [stagedFiles, setStagedFiles] = useState<StagedUploadFile[] | undefined>();
+  const [pastedImages, setPastedImages] = useState<AgentChatAttachment[]>([]);
+  const [selectedTabs, setSelectedTabs] = useState<OpenTabInfo[]>([]);
+  const [openTabs, setOpenTabs] = useState<OpenTabInfo[]>([]);
+  const [tabPickerOpen, setTabPickerOpen] = useState(false);
+  const [tabFilter, setTabFilter] = useState("");
+  const [selectionContext, setSelectionContext] = useState<PageSelectionInfo | undefined>(
+    incomingSelection,
+  );
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [dropNotice, setDropNotice] = useState<string | undefined>();
+  const [renamingThread, setRenamingThread] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
   const threadRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const draftChangedRef = useRef(false);
+  const handledPromptIdRef = useRef<string | undefined>();
 
   useEffect(() => {
     let mounted = true;
@@ -48,22 +149,197 @@ export function ChatPanel({ messages, currentLog, workers = [], running, waiting
         }
       })
       .catch(() => undefined);
+    void loadStagedUploadFiles()
+      .then((files) => {
+        if (mounted) setStagedFiles(files);
+      })
+      .catch(() => undefined);
     return () => {
       mounted = false;
     };
   }, []);
 
   useEffect(() => {
+    if (incomingSelection) {
+      setSelectionContext(incomingSelection);
+    }
+  }, [incomingSelection]);
+
+  useEffect(() => {
+    if (!incomingPrompt || handledPromptIdRef.current === incomingPrompt.id) {
+      return;
+    }
+    handledPromptIdRef.current = incomingPrompt.id;
+    if (incomingPrompt.selection) {
+      setSelectionContext(incomingPrompt.selection);
+    }
+    if (incomingPrompt.prompt) {
+      if (incomingPrompt.autoSend && !disabled && !busy && !running) {
+        void onSend(incomingPrompt.prompt, {
+          selection: incomingPrompt.selection,
+          threadId: activeThreadId,
+        });
+        setSelectionContext(undefined);
+        onClearIncomingSelection?.();
+      } else {
+        updateDraft(incomingPrompt.prompt);
+        requestAnimationFrame(() => inputRef.current?.focus());
+      }
+    } else {
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }
+  }, [incomingPrompt, disabled, busy, running, activeThreadId]);
+
+  useEffect(() => {
     threadRef.current?.scrollTo({
       top: threadRef.current.scrollHeight,
       behavior: "smooth",
     });
-  }, [messages.length, currentLog?.id, running, waitingForModel, modelRetryStatus?.attempt]);
+  }, [
+    messages.length,
+    messages.at(-1)?.content.length,
+    currentLog?.id,
+    running,
+    waitingForModel,
+    modelRetryStatus?.attempt,
+  ]);
 
   function updateDraft(value: string) {
     draftChangedRef.current = true;
     setDraft(value);
     void saveTaskDraft(value);
+    const atMatch = /(?:^|\s)@([^\s@]*)$/.exec(value);
+    if (atMatch && onListOpenTabs) {
+      setTabFilter(atMatch[1].toLowerCase());
+      if (!tabPickerOpen) {
+        void openTabPicker();
+      }
+    } else if (tabPickerOpen && !value.includes("@")) {
+      setTabPickerOpen(false);
+    }
+  }
+
+  async function openTabPicker() {
+    if (!onListOpenTabs) return;
+    setTabPickerOpen(true);
+    try {
+      const tabs = await onListOpenTabs();
+      setOpenTabs(tabs);
+    } catch {
+      setOpenTabs([]);
+    }
+  }
+
+  function toggleTabSelection(tab: OpenTabInfo) {
+    setSelectedTabs((current) =>
+      current.some((t) => t.tabId === tab.tabId)
+        ? current.filter((t) => t.tabId !== tab.tabId)
+        : [...current, tab].slice(0, 6),
+    );
+    // Clean trailing @query from draft when selected via @ mention
+    if (/(?:^|\s)@[^\s@]*$/.test(draft)) {
+      const cleaned = draft.replace(/(^|\s)@[^\s@]*$/, "$1");
+      setDraft(cleaned);
+      void saveTaskDraft(cleaned);
+    }
+    setTabPickerOpen(false);
+    requestAnimationFrame(() => inputRef.current?.focus());
+  }
+
+  async function captureSelection() {
+    if (!onGetPageSelection) return;
+    const sel = await onGetPageSelection();
+    if (sel?.text) {
+      setSelectionContext(sel);
+      setDropNotice(undefined);
+    } else {
+      setDropNotice("Highlight text on the page first, then click Quote.");
+      window.setTimeout(() => setDropNotice(undefined), 2400);
+    }
+  }
+
+  async function attachDroppedOrPastedFiles(files: File[], preferImageChat: boolean) {
+    const nextImages: AgentChatAttachment[] = [];
+    let latestStaged = stagedFiles || [];
+    const errors: string[] = [];
+
+    for (const file of files) {
+      if (file.size > MAX_STAGED_UPLOAD_BYTES) {
+        errors.push(`${file.name} exceeds ${formatFileSize(MAX_STAGED_UPLOAD_BYTES)}.`);
+        continue;
+      }
+      const dataUrl = await readFileAsDataUrl(file);
+      if (preferImageChat && file.type.startsWith("image/")) {
+        if (pastedImages.length + nextImages.length >= 4) {
+          errors.push("Up to 4 images can be attached per message.");
+          continue;
+        }
+        nextImages.push({
+          id: createId("img"),
+          name: file.name || `pasted-image-${Date.now()}.png`,
+          type: file.type || "image/png",
+          dataUrl,
+        });
+      } else {
+        if (latestStaged.length >= MAX_STAGED_FILES) {
+          errors.push(`Up to ${MAX_STAGED_FILES} files can be staged.`);
+          continue;
+        }
+        latestStaged = await addStagedUploadFile({
+          id: createId("file"),
+          name: file.name,
+          type: file.type || "application/octet-stream",
+          size: file.size,
+          dataUrl,
+          createdAt: Date.now(),
+        });
+      }
+    }
+
+    if (nextImages.length > 0) {
+      setPastedImages((prev) => [...prev, ...nextImages].slice(0, 4));
+    }
+    if (latestStaged !== stagedFiles) {
+      setStagedFiles(latestStaged);
+    }
+    if (errors.length > 0) {
+      setDropNotice(errors.join(" "));
+      window.setTimeout(() => setDropNotice(undefined), 3000);
+    }
+  }
+
+  function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    const items = Array.from(event.clipboardData?.items || []);
+    const imageFiles = items
+      .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => Boolean(file));
+    if (imageFiles.length > 0) {
+      event.preventDefault();
+      void attachDroppedOrPastedFiles(imageFiles, true);
+    }
+  }
+
+  function handleDragOver(event: DragEvent<HTMLDivElement>) {
+    if (event.dataTransfer.types.includes("Files")) {
+      event.preventDefault();
+      setIsDraggingOver(true);
+    }
+  }
+
+  function handleDragLeave(event: DragEvent<HTMLDivElement>) {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      setIsDraggingOver(false);
+    }
+  }
+
+  function handleDrop(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setIsDraggingOver(false);
+    const files = Array.from(event.dataTransfer.files || []);
+    if (files.length > 0) {
+      void attachDroppedOrPastedFiles(files, true);
+    }
   }
 
   function useStarter(value: string) {
@@ -77,18 +353,43 @@ export function ChatPanel({ messages, currentLog, workers = [], running, waiting
       return;
     }
 
+    const sendOptions: ChatSendOptions = {
+      threadId: activeThreadId,
+      ...(selectedTabs.length > 0
+        ? { tabIds: selectedTabs.map((t) => t.tabId) }
+        : {}),
+      ...(selectionContext ? { selection: selectionContext } : {}),
+      ...(pastedImages.length > 0 ? { images: pastedImages } : {}),
+    };
+
     setBusy(true);
     updateDraft("");
+    setTabPickerOpen(false);
+    const prevImages = pastedImages;
+    const prevTabs = selectedTabs;
+    const prevSelection = selectionContext;
+    setPastedImages([]);
+    setSelectedTabs([]);
+    setSelectionContext(undefined);
+    onClearIncomingSelection?.();
     try {
-      await onSend(message);
+      await onSend(message, sendOptions);
     } catch {
       updateDraft(message);
+      setPastedImages(prevImages);
+      setSelectedTabs(prevTabs);
+      setSelectionContext(prevSelection);
     } finally {
       setBusy(false);
     }
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Escape" && tabPickerOpen) {
+      event.preventDefault();
+      setTabPickerOpen(false);
+      return;
+    }
     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) {
       return;
     }
@@ -96,23 +397,121 @@ export function ChatPanel({ messages, currentLog, workers = [], running, waiting
     void sendMessage();
   }
 
+  const activeThread = threads.find((t) => t.id === activeThreadId);
+  const filteredOpenTabs = openTabs.filter((tab) => {
+    if (!tabFilter) return true;
+    return (
+      tab.title.toLowerCase().includes(tabFilter) ||
+      tab.url.toLowerCase().includes(tabFilter)
+    );
+  });
+
+  async function commitRename() {
+    if (activeThread && renameDraft.trim() && onRenameThread) {
+      await onRenameThread(activeThread.id, renameDraft.trim());
+    }
+    setRenamingThread(false);
+  }
+
   return (
-    <section className="chat-workspace" aria-label="Agent chat">
+    <section
+      className={`chat-workspace ${isDraggingOver ? "is-drag-over" : ""}`}
+      aria-label="Agent chat"
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       <header className="chat-header">
-        <div>
-          <span className="agent-kicker">Conversation</span>
-          <h2>Chat with your browser agent</h2>
+        <div className="chat-thread-bar">
+          {threads.length > 0 && onSelectThread ? (
+            renamingThread && activeThread ? (
+              <input
+                className="thread-rename-input"
+                aria-label="Rename chat thread"
+                value={renameDraft}
+                autoFocus
+                onChange={(event) => setRenameDraft(event.target.value)}
+                onBlur={() => void commitRename()}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void commitRename();
+                  if (event.key === "Escape") setRenamingThread(false);
+                }}
+              />
+            ) : (
+              <select
+                className="thread-select"
+                aria-label="Chat thread"
+                value={activeThreadId || threads[0]?.id || ""}
+                disabled={running}
+                onChange={(event) => void onSelectThread(event.target.value)}
+              >
+                {threads.map((thread) => (
+                  <option key={thread.id} value={thread.id}>
+                    {thread.title}
+                  </option>
+                ))}
+              </select>
+            )
+          ) : (
+            <div>
+              <span className="agent-kicker">Conversation</span>
+              <h2>Chat with your browser agent</h2>
+            </div>
+          )}
         </div>
-        <button
-          type="button"
-          className="chat-clear-button"
-          disabled={!messages.length || running}
-          aria-label="Clear chat"
-          title="Clear chat"
-          onClick={() => void onClear()}
-        >
-          <Trash2 aria-hidden="true" />
-        </button>
+
+        <div className="chat-header-actions">
+          {onCreateThread ? (
+            <button
+              type="button"
+              className="chat-header-btn"
+              disabled={running}
+              aria-label="New chat thread"
+              title="New chat thread"
+              onClick={() => void onCreateThread()}
+            >
+              <MessageSquarePlus aria-hidden="true" />
+            </button>
+          ) : null}
+          {activeThread && onRenameThread && !renamingThread ? (
+            <button
+              type="button"
+              className="chat-header-btn"
+              disabled={running}
+              aria-label="Rename thread"
+              title="Rename thread"
+              onClick={() => {
+                setRenameDraft(activeThread.title);
+                setRenamingThread(true);
+              }}
+            >
+              <Pencil aria-hidden="true" />
+            </button>
+          ) : null}
+          {threads.length > 1 && activeThread && onDeleteThread ? (
+            <button
+              type="button"
+              className="chat-clear-button"
+              disabled={running}
+              aria-label="Delete thread"
+              title="Delete thread"
+              onClick={() => void onDeleteThread(activeThread.id)}
+            >
+              <Trash2 aria-hidden="true" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="chat-clear-button"
+              disabled={!messages.length || running}
+              aria-label="Clear chat"
+              title="Clear chat"
+              onClick={() => void onClear()}
+            >
+              <Trash2 aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </header>
 
       <div className="chat-thread" ref={threadRef} aria-live="polite">
@@ -205,17 +604,143 @@ export function ChatPanel({ messages, currentLog, workers = [], running, waiting
       ) : null}
 
       <div className="chat-composer">
+        {isDraggingOver ? (
+          <div className="composer-drop-overlay" role="status">
+            Drop images to ask about them, or files to stage for upload
+          </div>
+        ) : null}
+
+        {selectionContext || selectedTabs.length > 0 || pastedImages.length > 0 ? (
+          <div className="composer-context-strip">
+            {selectionContext ? (
+              <span className="context-chip selection-chip" title={selectionContext.text}>
+                <Quote aria-hidden="true" />
+                <span>“{selectionContext.text.slice(0, 48)}{selectionContext.text.length > 48 ? "…" : ""}”</span>
+                <button
+                  type="button"
+                  aria-label="Remove page selection"
+                  onClick={() => {
+                    setSelectionContext(undefined);
+                    onClearIncomingSelection?.();
+                  }}
+                >
+                  <X aria-hidden="true" />
+                </button>
+              </span>
+            ) : null}
+
+            {selectedTabs.map((tab) => (
+              <span key={tab.tabId} className="context-chip tab-chip" title={tab.url}>
+                <AtSign aria-hidden="true" />
+                <span>{tab.title.slice(0, 32)}{tab.title.length > 32 ? "…" : ""}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${tab.title}`}
+                  onClick={() =>
+                    setSelectedTabs((prev) => prev.filter((t) => t.tabId !== tab.tabId))
+                  }
+                >
+                  <X aria-hidden="true" />
+                </button>
+              </span>
+            ))}
+
+            {pastedImages.map((img) => (
+              <span key={img.id} className="context-chip image-chip" title={img.name}>
+                <img src={img.dataUrl} alt={img.name} className="context-chip-thumb" />
+                <span>{img.name.slice(0, 22)}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${img.name}`}
+                  onClick={() =>
+                    setPastedImages((prev) => prev.filter((item) => item.id !== img.id))
+                  }
+                >
+                  <X aria-hidden="true" />
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+
+        {tabPickerOpen ? (
+          <div className="tab-picker-popover" role="listbox" aria-label="Attach open tabs">
+            <div className="tab-picker-header">
+              <span>Attach open tabs</span>
+              <button
+                type="button"
+                aria-label="Close tab picker"
+                onClick={() => setTabPickerOpen(false)}
+              >
+                <X aria-hidden="true" />
+              </button>
+            </div>
+            {filteredOpenTabs.length === 0 ? (
+              <p className="tab-picker-empty">No open http(s) tabs found.</p>
+            ) : (
+              <ul className="tab-picker-list">
+                {filteredOpenTabs.map((tab) => {
+                  const chosen = selectedTabs.some((t) => t.tabId === tab.tabId);
+                  return (
+                    <li key={tab.tabId}>
+                      <button
+                        type="button"
+                        className={`tab-picker-item ${chosen ? "is-selected" : ""}`}
+                        onClick={() => toggleTabSelection(tab)}
+                      >
+                        <span className="tab-picker-title">{tab.title}</span>
+                        <small className="tab-picker-url">{tab.url}</small>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        ) : null}
+
         <div className="chat-composer-main">
-          <FileStagingPanel disabled={busy} />
+          <div className="composer-tools">
+            <FileStagingPanel
+              disabled={busy}
+              externalFiles={stagedFiles}
+              onFilesChange={setStagedFiles}
+            />
+            {onListOpenTabs ? (
+              <button
+                type="button"
+                className={`icon-button ${selectedTabs.length > 0 ? "has-file" : ""}`}
+                title="Attach open tabs (@tab)"
+                aria-label="Attach open tabs"
+                disabled={busy}
+                onClick={() => (tabPickerOpen ? setTabPickerOpen(false) : void openTabPicker())}
+              >
+                <AtSign aria-hidden="true" />
+              </button>
+            ) : null}
+            {onGetPageSelection ? (
+              <button
+                type="button"
+                className={`icon-button ${selectionContext ? "has-file" : ""}`}
+                title="Attach highlighted text from active page"
+                aria-label="Attach page selection"
+                disabled={busy}
+                onClick={() => void captureSelection()}
+              >
+                <Quote aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
           <label className="sr-only" htmlFor="chat-message">Message</label>
           <textarea
             ref={inputRef}
             id="chat-message"
             value={draft}
             rows={2}
-            placeholder="Type your message..."
+            placeholder="Ask anything, type @ for tabs, or paste a screenshot..."
             disabled={busy}
             onChange={(event) => updateDraft(event.target.value)}
+            onPaste={handlePaste}
             onKeyDown={handleKeyDown}
           />
           <button
@@ -229,7 +754,13 @@ export function ChatPanel({ messages, currentLog, workers = [], running, waiting
             {running ? <Square aria-hidden="true" /> : <Send aria-hidden="true" />}
           </button>
         </div>
-        <p className="composer-model"><span>{jevActive ? "LLM:" : "Model:"}</span> {model || "Not configured"}</p>
+
+        {dropNotice ? <p className="composer-drop-notice" role="status">{dropNotice}</p> : null}
+
+        <p className="composer-model">
+          <span>{jevActive ? "LLM:" : "Model:"}</span> {model || "Not configured"}
+          {synthesisModel ? <span className="composer-model-secondary"> · Synthesis: {synthesisModel}</span> : null}
+        </p>
       </div>
 
       {disabled ? <p className="inline-warning">{jevActive ? "Add an LLM API key in Settings. Jev cannot run alone." : "Add an API key in Settings."}</p> : null}
@@ -495,8 +1026,31 @@ function ChatMessage({
       {!isUser ? <span className="chat-avatar" aria-hidden="true"><Bot /></span> : null}
       <div className={`chat-message-stack ${message.kind === "question" ? "question-message" : ""}`}>
         {message.kind === "question" ? <span className="message-label">Needs your input</span> : null}
-        <div className={`chat-bubble ${isUser ? "user-bubble" : "assistant-bubble"}`}>
-          {isUser ? <p>{message.content}</p> : <Markdown text={message.content} />}
+        {(message.attachments?.length || message.referencedTabs?.length) ? (
+          <div className="message-meta-chips">
+            {message.referencedTabs?.map((tab) => (
+              <span key={tab.url} className="meta-chip" title={tab.url}>
+                <AtSign aria-hidden="true" />
+                {tab.title.slice(0, 28)}
+              </span>
+            ))}
+            {message.attachments?.map((att) => (
+              <span key={att.id} className="meta-chip">
+                <ImageIcon aria-hidden="true" />
+                {att.name.slice(0, 24)}
+              </span>
+            ))}
+          </div>
+        ) : null}
+        <div className={`chat-bubble ${isUser ? "user-bubble" : "assistant-bubble"} ${message.streaming ? "is-streaming" : ""}`}>
+          {isUser ? (
+            <p>{message.content}</p>
+          ) : (
+            <>
+              <Markdown text={message.content || (message.streaming ? "…" : "")} />
+              {message.streaming ? <span className="stream-cursor" aria-hidden="true" /> : null}
+            </>
+          )}
         </div>
         <div className="chat-message-footer">
           <time>{formatMessageTime(message.timestamp)}</time>

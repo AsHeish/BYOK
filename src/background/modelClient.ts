@@ -14,6 +14,7 @@ import type {
 } from "../shared/types";
 import {
   DEFAULT_SETTINGS,
+  isProviderKeyOptional,
   MAX_REQUEST_TIMEOUT_SECONDS,
   MIN_REQUEST_TIMEOUT_SECONDS,
   normalizePositiveInteger,
@@ -34,8 +35,12 @@ const CHAT_TEMPLATE_TOKEN =
 const TEMPLATE_TOKEN_HINT =
   "the inference server kept generating past the end of the model turn. Check its stop tokens and chat template.";
 
-type PromptCacheStrategy = "none" | "openai" | "automatic-prefix";
-type ModelApi = OpenAiApi;
+type PromptCacheStrategy =
+  | "none"
+  | "openai"
+  | "anthropic"
+  | "automatic-prefix";
+type ModelApi = OpenAiApi | "anthropic";
 
 interface ModelEndpoint {
   url: string;
@@ -86,6 +91,18 @@ interface OpenAiResponsesResponse {
   };
 }
 
+interface AnthropicMessagesResponse {
+  stop_reason?: string;
+  content?: Array<{ type?: string; text?: string }>;
+  error?: { message?: string };
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_input_tokens?: number;
+    cache_creation_input_tokens?: number;
+  };
+}
+
 interface ModelOutput {
   content?: string;
   usage?: ChatUsage;
@@ -95,7 +112,7 @@ interface ModelOutput {
 }
 
 export interface ModelOutputDebug {
-  api: OpenAiApi;
+  api: ModelApi;
   status: number;
   finishReason?: string;
   source: "content" | "http-body";
@@ -184,6 +201,7 @@ export interface ModelHttpRequest {
   headers: Record<string, string>;
   body: string;
   signal: AbortSignal;
+  onChunk?: (chunk: string) => void;
 }
 
 export interface ModelHttpResponse {
@@ -531,7 +549,7 @@ export async function testModelConnection(
   settings: AgentSettings,
   signal?: AbortSignal,
 ): Promise<{ ok: true; latencyMs: number }> {
-  if (!settings.apiKey.trim()) {
+  if (!settings.apiKey.trim() && !isProviderKeyOptional(settings)) {
     throw new ModelClientError("API key is required.");
   }
   if (!settings.model.trim()) {
@@ -597,6 +615,169 @@ export async function testModelConnection(
   }
 }
 
+export async function requestStreamingText(
+  settings: AgentSettings,
+  messages: ChatMessage[],
+  onDelta: (delta: string) => void,
+  signal?: AbortSignal,
+): Promise<{ text: string; usage: ModelUsageEvent }> {
+  if (signal?.aborted) {
+    throw new ModelRequestCancelledError();
+  }
+  const endpoint = buildModelEndpoint(settings);
+  const requestTimeoutMs = getRequestTimeoutMs(settings);
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const cancelRequest = () => controller.abort();
+  signal?.addEventListener("abort", cancelRequest, { once: true });
+  const timeoutId = setTimeout(() => controller.abort(), requestTimeoutMs);
+
+  let accumulated = "";
+  let sseBuffer = "";
+  let streamedUsage: ChatUsage | undefined;
+
+  const processSseLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) return;
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === "[DONE]") return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return;
+    }
+    if (!isRecord(parsed)) return;
+
+    if (endpoint.api === "anthropic") {
+      const eventType = typeof parsed.type === "string" ? parsed.type : "";
+      if (
+        eventType === "content_block_delta" &&
+        isRecord(parsed.delta) &&
+        typeof parsed.delta.text === "string"
+      ) {
+        accumulated += parsed.delta.text;
+        onDelta(parsed.delta.text);
+      } else if (eventType === "message_start" && isRecord(parsed.message) && isRecord(parsed.message.usage)) {
+        const u = parsed.message.usage as Record<string, number | undefined>;
+        streamedUsage = {
+          prompt_tokens: u.input_tokens,
+          cached_tokens: u.cache_read_input_tokens,
+          completion_tokens: u.output_tokens,
+        };
+      } else if (eventType === "message_delta" && isRecord(parsed.usage)) {
+        const u = parsed.usage as Record<string, number | undefined>;
+        streamedUsage = {
+          ...streamedUsage,
+          completion_tokens: u.output_tokens ?? streamedUsage?.completion_tokens,
+          total_tokens:
+            (streamedUsage?.prompt_tokens || 0) +
+            (u.output_tokens ?? streamedUsage?.completion_tokens ?? 0),
+        };
+      }
+      return;
+    }
+
+    if (endpoint.api === "responses") {
+      const eventType = typeof parsed.type === "string" ? parsed.type : "";
+      if (eventType === "response.output_text.delta" && typeof parsed.delta === "string") {
+        accumulated += parsed.delta;
+        onDelta(parsed.delta);
+      } else if (eventType === "response.completed" && isRecord(parsed.response) && isRecord(parsed.response.usage)) {
+        const u = parsed.response.usage as {
+          input_tokens?: number;
+          output_tokens?: number;
+          total_tokens?: number;
+          input_tokens_details?: { cached_tokens?: number };
+        };
+        streamedUsage = {
+          prompt_tokens: u.input_tokens,
+          completion_tokens: u.output_tokens,
+          total_tokens: u.total_tokens,
+          input_tokens_details: u.input_tokens_details,
+        };
+      }
+      return;
+    }
+
+    // OpenAI-compatible Chat Completions SSE
+    const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
+    const first = choices[0];
+    if (isRecord(first) && isRecord(first.delta) && typeof first.delta.content === "string") {
+      accumulated += first.delta.content;
+      onDelta(first.delta.content);
+    }
+    if (isRecord(parsed.usage)) {
+      streamedUsage = parsed.usage as ChatUsage;
+    }
+  };
+
+  try {
+    const result = await postModelRequest({
+      endpoint,
+      settings,
+      messages,
+      signal: controller.signal,
+      includeResponseFormat: false,
+      promptCacheStrategy: getPromptCacheStrategy(settings),
+      stream: true,
+      onChunk: (chunk) => {
+        sseBuffer += chunk;
+        const lines = sseBuffer.split(/\r?\n/);
+        sseBuffer = lines.pop() || "";
+        for (const line of lines) {
+          processSseLine(line);
+        }
+      },
+    });
+    if (sseBuffer) {
+      processSseLine(sseBuffer);
+    }
+    if (signal?.aborted) {
+      throw new ModelRequestCancelledError();
+    }
+    if (!result.ok) {
+      const usage = buildUsageEvent(settings, streamedUsage, startedAt, 1, result.status, false);
+      throw new ModelClientError(
+        formatHttpError(result.status, result.responseText),
+        result.status,
+        usage,
+      );
+    }
+
+    // Fallback if provider returned non-SSE JSON despite stream:true
+    if (!accumulated && result.responseText.trim().startsWith("{")) {
+      try {
+        const parsed = JSON.parse(result.responseText);
+        const output = readModelOutput(endpoint.api, parsed);
+        if (output.content) {
+          accumulated = output.content;
+          onDelta(accumulated);
+        }
+        if (output.usage) streamedUsage = output.usage;
+      } catch {
+        // Ignore fallback parse error
+      }
+    }
+
+    const usage = buildUsageEvent(settings, streamedUsage, startedAt, 1, result.status, true);
+    return { text: accumulated.trim(), usage };
+  } catch (error) {
+    if (error instanceof ModelRequestCancelledError || signal?.aborted) {
+      throw new ModelRequestCancelledError();
+    }
+    if (isAbortError(error)) {
+      throw new ModelClientError(
+        `The streaming request timed out after ${Math.round(requestTimeoutMs / 1000)} seconds.`,
+      );
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener("abort", cancelRequest);
+  }
+}
+
 async function postModelRequest(args: {
   endpoint: ModelEndpoint;
   settings: AgentSettings;
@@ -605,41 +786,91 @@ async function postModelRequest(args: {
   includeResponseFormat: boolean;
   promptCacheStrategy: PromptCacheStrategy;
   maxTokens?: number;
+  stream?: boolean;
+  onChunk?: (chunk: string) => void;
 }): Promise<ModelHttpResponse> {
   const { api } = args.endpoint;
   const reasoningModel = isOpenAiReasoningModel(args.settings.model);
-  const body: Record<string, unknown> =
-    api === "responses"
-      ? {
-          model: args.settings.model,
-          input: toResponsesInput(args.messages),
-          store: false,
-        }
-      : { model: args.settings.model, messages: args.messages };
-  // OpenAI reasoning models reject non-default sampling temperatures.
-  if (!reasoningModel) body.temperature = 0.2;
-  Object.assign(body, getThinkingParameters(args.settings, api));
-  if (args.maxTokens) {
-    const tokenField =
+  let body: Record<string, unknown>;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+
+  if (api === "anthropic") {
+    const systemMessages = args.messages.filter((m) => m.role === "system");
+    const nonSystemMessages = args.messages.filter((m) => m.role !== "system");
+    const useAnthropicCache = args.promptCacheStrategy === "anthropic";
+    body = {
+      model: args.settings.model,
+      max_tokens: args.maxTokens || 4096,
+      messages: toAnthropicMessages(nonSystemMessages, useAnthropicCache),
+    };
+    if (systemMessages.length > 0) {
+      const systemText = systemMessages
+        .map((m) => getMessageText(m.content))
+        .join("\n\n");
+      body.system = useAnthropicCache
+        ? [{ type: "text", text: systemText, cache_control: { type: "ephemeral" } }]
+        : systemText;
+    }
+    if (args.settings.disableThinking !== true) {
+      body.temperature = 0.2;
+    } else {
+      body.thinking = { type: "disabled" };
+    }
+    if (args.stream) {
+      body.stream = true;
+    }
+    if (args.settings.apiKey.trim()) {
+      headers["x-api-key"] = args.settings.apiKey.trim();
+    }
+    headers["anthropic-version"] = "2023-06-01";
+    headers["anthropic-dangerous-direct-browser-access"] = "true";
+  } else {
+    body =
       api === "responses"
-        ? "max_output_tokens"
-        : reasoningModel
-          ? "max_completion_tokens"
-          : "max_tokens";
-    body[tokenField] = args.maxTokens;
-  }
+        ? {
+            model: args.settings.model,
+            input: toResponsesInput(args.messages),
+            store: false,
+          }
+        : { model: args.settings.model, messages: args.messages };
+    // OpenAI reasoning models reject non-default sampling temperatures.
+    if (!reasoningModel) body.temperature = 0.2;
+    Object.assign(body, getThinkingParameters(args.settings, api));
+    if (args.maxTokens) {
+      const tokenField =
+        api === "responses"
+          ? "max_output_tokens"
+          : reasoningModel
+            ? "max_completion_tokens"
+            : "max_tokens";
+      body[tokenField] = args.maxTokens;
+    }
 
-  if (args.promptCacheStrategy === "openai") {
-    body.prompt_cache_key = buildPromptCacheKey(args.settings, args.messages);
-    if (supportsInMemoryPromptCache(args.settings.model))
-      body.prompt_cache_retention = "in_memory";
-  } else if (args.promptCacheStrategy === "automatic-prefix") {
-    body.cache_salt = buildPromptCacheKey(args.settings, args.messages);
-  }
+    if (args.promptCacheStrategy === "openai") {
+      body.prompt_cache_key = buildPromptCacheKey(args.settings, args.messages);
+      if (supportsInMemoryPromptCache(args.settings.model))
+        body.prompt_cache_retention = "in_memory";
+    } else if (args.promptCacheStrategy === "automatic-prefix") {
+      body.cache_salt = buildPromptCacheKey(args.settings, args.messages);
+    }
 
-  if (args.includeResponseFormat) {
-    if (api === "responses") body.text = { format: { type: "json_object" } };
-    else body.response_format = { type: "json_object" };
+    if (args.includeResponseFormat) {
+      if (api === "responses") body.text = { format: { type: "json_object" } };
+      else body.response_format = { type: "json_object" };
+    }
+
+    if (args.stream) {
+      body.stream = true;
+      if (api === "chat" && args.settings.provider === "openai") {
+        body.stream_options = { include_usage: true };
+      }
+    }
+
+    if (args.settings.apiKey.trim()) {
+      headers.Authorization = `Bearer ${args.settings.apiKey.trim()}`;
+    }
   }
 
   logAiRequestPayload({
@@ -652,10 +883,6 @@ async function postModelRequest(args: {
     includeResponseFormat: args.includeResponseFormat,
   });
 
-  const headers = {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${args.settings.apiKey}`,
-  };
   const requestBody = JSON.stringify(body);
 
   if (modelRequestTransport) {
@@ -664,6 +891,7 @@ async function postModelRequest(args: {
       headers,
       body: requestBody,
       signal: args.signal,
+      onChunk: args.onChunk,
     });
   }
 
@@ -674,12 +902,82 @@ async function postModelRequest(args: {
     body: requestBody,
   });
 
+  if (args.stream && args.onChunk && response.ok && response.body) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let fullText = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const text = decoder.decode(value, { stream: true });
+        if (text) {
+          fullText += text;
+          args.onChunk(text);
+        }
+      }
+      const trailing = decoder.decode();
+      if (trailing) {
+        fullText += trailing;
+        args.onChunk(trailing);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return {
+      ok: response.ok,
+      status: response.status,
+      statusText: response.statusText,
+      responseText: fullText,
+    };
+  }
+
   return {
     ok: response.ok,
     status: response.status,
     statusText: response.statusText,
     responseText: await response.text(),
   };
+}
+
+function toAnthropicMessages(
+  messages: ChatMessage[],
+  useCache: boolean,
+): Array<Record<string, unknown>> {
+  const result = messages.map((message, index) => {
+    const role = message.role === "assistant" ? "assistant" : "user";
+    if (typeof message.content === "string") {
+      const shouldCacheFirstUser = useCache && index === 0 && role === "user";
+      return {
+        role,
+        content: shouldCacheFirstUser
+          ? [{ type: "text", text: message.content, cache_control: { type: "ephemeral" } }]
+          : message.content,
+      };
+    }
+    const blocks = message.content.map((part) => {
+      if (part.type === "text") {
+        return { type: "text", text: part.text };
+      }
+      const match = /^data:([^;]+);base64,(.+)$/s.exec(part.image_url.url);
+      if (match) {
+        return {
+          type: "image",
+          source: {
+            type: "base64",
+            media_type: match[1],
+            data: match[2],
+          },
+        };
+      }
+      return {
+        type: "image",
+        source: { type: "url", url: part.image_url.url },
+      };
+    });
+    return { role, content: blocks };
+  });
+  return result.length > 0 ? result : [{ role: "user", content: "Continue." }];
 }
 
 function getThinkingParameters(
@@ -747,6 +1045,30 @@ function toResponsesInput(
 
 function readModelOutput(api: ModelApi, data: unknown): ModelOutput {
   if (!isRecord(data)) return { hasOutput: false };
+  if (api === "anthropic") {
+    const anthropic = data as AnthropicMessagesResponse;
+    const text = (anthropic.content || [])
+      .map((part) => (part.type === "text" ? part.text || "" : ""))
+      .join("");
+    const inputTokens = anthropic.usage?.input_tokens;
+    const outputTokens = anthropic.usage?.output_tokens;
+    const cachedTokens = anthropic.usage?.cache_read_input_tokens;
+    return {
+      content: text || undefined,
+      usage: anthropic.usage && {
+        prompt_tokens: inputTokens,
+        completion_tokens: outputTokens,
+        total_tokens:
+          typeof inputTokens === "number" || typeof outputTokens === "number"
+            ? (inputTokens || 0) + (outputTokens || 0)
+            : undefined,
+        cached_tokens: cachedTokens,
+      },
+      errorMessage: anthropic.error?.message,
+      finishReason: anthropic.stop_reason === "max_tokens" ? "length" : anthropic.stop_reason,
+      hasOutput: Boolean(anthropic.content?.length),
+    };
+  }
   if (api === "chat") {
     const chat = data as OpenAiChatCompletionResponse;
     return {
@@ -863,7 +1185,7 @@ function shouldRetryWithoutPromptCacheFields(
 ): boolean {
   return (
     (status === 400 || status === 422) &&
-    /prompt_cache_key|prompt_cache_retention|cache_salt|prompt cache|prompt caching|prefix cach/i.test(
+    /prompt_cache_key|prompt_cache_retention|cache_salt|cache_control|prompt cache|prompt caching|prefix cach/i.test(
       body,
     )
   );
@@ -884,6 +1206,9 @@ function getPromptCacheStrategy(settings: AgentSettings): PromptCacheStrategy {
   const mode = settings.promptCacheMode || "auto";
   if (mode === "off") {
     return "none";
+  }
+  if (settings.provider === "anthropic") {
+    return "anthropic";
   }
   if (isAutomaticPrefixCacheModel(settings.model)) {
     return "automatic-prefix";
@@ -1080,6 +1405,17 @@ function buildModelEndpoint(settings: AgentSettings): ModelEndpoint {
     parsed = new URL(trimmed);
   } catch {
     throw new ModelClientError("API base URL is invalid.");
+  }
+
+  if (settings.provider === "anthropic") {
+    const basePath = parsed.pathname
+      .replace(/\/+$/, "")
+      .replace(/\/messages$/, "");
+    const withVersion = basePath.endsWith("/v1") ? basePath : `${basePath}/v1`;
+    return {
+      url: `${parsed.origin}${withVersion}/messages${parsed.search}`,
+      api: "anthropic",
+    };
   }
 
   const api = resolveModelApi(settings);

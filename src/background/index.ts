@@ -17,6 +17,7 @@ import {
   ModelRequestCancelledError,
   requestAgentStep,
   requestFieldText,
+  requestStreamingText,
   sanitizeMessagesForLogging,
   setModelRequestTransport,
   testModelConnection,
@@ -67,22 +68,30 @@ import {
 import { dataUrlToUint8Array, formatFileSize } from "../shared/fileData";
 import {
   DEFAULT_SETTINGS,
+  hasRequiredCredentials,
   MAX_CHAT_MESSAGES,
+  MAX_CHAT_THREADS,
   MAX_LOG_ENTRIES,
   MAX_TRACKED_TABS,
   normalizePositiveInteger,
+  resolveRoleSettings,
 } from "../shared/defaults";
 import { createId } from "../shared/ids";
 import {
   clearChatMessages,
+  deriveThreadTitle,
   loadChatMessages,
+  loadChatThreads,
   loadStagedUploadFile,
+  loadStagedUploadFiles,
   markInterruptedRunReports,
   saveChatMessages,
+  saveChatThreads,
   saveRunReport,
 } from "../shared/storage";
 import type {
   AgentAction,
+  AgentChatAttachment,
   AgentChatMessage,
   AgentSettings,
   AgentLogEntry,
@@ -91,13 +100,18 @@ import type {
   AgentRequirementUpdate,
   AgentUsageSnapshot,
   BackgroundToSidePanelMessage,
+  ChatSendOptions,
+  ChatThread,
   ContentWaitCheckResult,
   ContentActionResult,
   DomElementInfo,
+  ExtractedPageData,
   FullPageDocument,
   ModelRetryStatus,
   ModelUsageEvent,
+  OpenTabInfo,
   PageObservation,
+  PageSelectionInfo,
   ParallelWorkerStatus,
   RunFinding,
   RunReport,
@@ -154,18 +168,31 @@ let pendingChatContinuation:
   | undefined;
 let logs: AgentLogEntry[] = [];
 let chatMessages: AgentChatMessage[] = [];
+let chatThreads: ChatThread[] = [];
+let activeThreadId = "thread-default";
+let pendingContextPrompt:
+  | { prompt: string; selection?: PageSelectionInfo; autoSend?: boolean }
+  | undefined;
 let usageSnapshot: AgentUsageSnapshot = createEmptyUsageSnapshot();
 let runReportWriteQueue: Promise<void> = Promise.resolve();
 let chatMessageWriteQueue: Promise<void> = Promise.resolve();
 let pendingModelRequestCount = 0;
 let modelRetryStatus: ModelRetryStatus | undefined;
 const historyDisabledRunIds = new Set<string>();
-const chatMessagesReady = loadChatMessages()
-  .then((messages) => {
-    chatMessages = messages;
+const chatMessagesReady = loadChatThreads()
+  .then(({ threads, activeThreadId: loadedActiveId }) => {
+    chatThreads = threads;
+    activeThreadId = loadedActiveId;
+    const active = threads.find((t) => t.id === loadedActiveId) || threads[0];
+    chatMessages = active ? [...active.messages] : [];
   })
   .catch((error: unknown) => {
-    console.warn("Could not load chat messages.", error);
+    console.warn("Could not load chat threads.", error);
+    return loadChatMessages()
+      .then((messages) => {
+        chatMessages = messages;
+      })
+      .catch(() => undefined);
   });
 
 const SIDE_PANEL_PATH = "sidepanel.html";
@@ -196,11 +223,110 @@ void markInterruptedRunReports().catch((error: unknown) => {
 
 chrome.runtime.onInstalled.addListener(() => {
   configureSidePanelSafely();
+  registerContextMenusSafely();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   configureSidePanelSafely();
+  registerContextMenusSafely();
 });
+
+const CONTEXT_MENU_IDS = {
+  ASK_SELECTION: "byok-ask-selection",
+  SUMMARIZE_SELECTION: "byok-summarize-selection",
+  EXPLAIN_SELECTION: "byok-explain-selection",
+  ASK_LINK: "byok-ask-link",
+  SUMMARIZE_PAGE: "byok-summarize-page",
+} as const;
+
+function registerContextMenusSafely(): void {
+  if (!chrome.contextMenus?.create) return;
+  try {
+    chrome.contextMenus.removeAll(() => {
+      void chrome.runtime.lastError;
+      chrome.contextMenus.create({
+        id: CONTEXT_MENU_IDS.ASK_SELECTION,
+        title: "Ask BYOK Agent about selection",
+        contexts: ["selection"],
+      });
+      chrome.contextMenus.create({
+        id: CONTEXT_MENU_IDS.SUMMARIZE_SELECTION,
+        title: "Summarize selection with BYOK Agent",
+        contexts: ["selection"],
+      });
+      chrome.contextMenus.create({
+        id: CONTEXT_MENU_IDS.EXPLAIN_SELECTION,
+        title: "Explain selection with BYOK Agent",
+        contexts: ["selection"],
+      });
+      chrome.contextMenus.create({
+        id: CONTEXT_MENU_IDS.ASK_LINK,
+        title: "Inspect link with BYOK Agent",
+        contexts: ["link"],
+      });
+      chrome.contextMenus.create({
+        id: CONTEXT_MENU_IDS.SUMMARIZE_PAGE,
+        title: "Summarize this page with BYOK Agent",
+        contexts: ["page"],
+      });
+    });
+  } catch (error) {
+    console.warn("Could not register context menus.", error);
+  }
+}
+
+if (chrome.contextMenus?.onClicked) {
+  chrome.contextMenus.onClicked.addListener((info, tab) => {
+    const selectionText = String(info.selectionText || "").trim().slice(0, 6_000);
+    const pageUrl = String(info.pageUrl || tab?.url || "");
+    const pageTitle = String(tab?.title || "");
+    const selection: PageSelectionInfo | undefined = selectionText
+      ? { text: selectionText, url: pageUrl, title: pageTitle }
+      : undefined;
+
+    let prompt = "";
+    let autoSend = false;
+    switch (info.menuItemId) {
+      case CONTEXT_MENU_IDS.SUMMARIZE_SELECTION:
+        prompt = "Summarize the selected text concisely with key bullet points.";
+        autoSend = true;
+        break;
+      case CONTEXT_MENU_IDS.EXPLAIN_SELECTION:
+        prompt = "Explain the selected text clearly in plain language.";
+        autoSend = true;
+        break;
+      case CONTEXT_MENU_IDS.ASK_SELECTION:
+        prompt = "";
+        autoSend = false;
+        break;
+      case CONTEXT_MENU_IDS.ASK_LINK:
+        prompt = info.linkUrl
+          ? `Open and summarize this link: ${info.linkUrl}`
+          : "Inspect the selected link.";
+        autoSend = false;
+        break;
+      case CONTEXT_MENU_IDS.SUMMARIZE_PAGE:
+        prompt = "Summarize the current page.";
+        autoSend = true;
+        break;
+      default:
+        return;
+    }
+
+    pendingContextPrompt = { prompt, selection, autoSend };
+    if (tab) {
+      void openSidePanel(tab);
+    } else {
+      void openSidePanelInLastFocusedWindow();
+    }
+    notifySidePanel({
+      type: "AGENT_CONTEXT_PROMPT",
+      prompt,
+      selection,
+      autoSend,
+    } satisfies BackgroundToSidePanelMessage);
+  });
+}
 
 chrome.action.onClicked.addListener((tab) => {
   void openSidePanel(tab);
@@ -317,7 +443,10 @@ async function handleRuntimeMessage(
             "The request has no selected configuration. Reload the extension and side panel before retrying.",
         };
       }
-      void startTask(message.message, "chat", message.settings);
+      if (message.options?.threadId && message.options.threadId !== activeThreadId) {
+        selectActiveThread(message.options.threadId);
+      }
+      void startTask(message.message, "chat", message.settings, message.options);
       return { ok: true };
 
     case "SIDEPANEL_RUN_TASK":
@@ -328,7 +457,10 @@ async function handleRuntimeMessage(
             "The request has no selected configuration. Reload the extension and side panel before retrying.",
         };
       }
-      void startTask(message.task, "run", message.settings);
+      if (message.options?.threadId && message.options.threadId !== activeThreadId) {
+        selectActiveThread(message.options.threadId);
+      }
+      void startTask(message.task, "run", message.settings, message.options);
       return { ok: true };
 
     case "SIDEPANEL_TEST_MODEL_CONNECTION":
@@ -362,13 +494,124 @@ async function handleRuntimeMessage(
       return { ok: true };
     }
 
+    case "SIDEPANEL_LIST_OPEN_TABS": {
+      const allTabs = await chrome.tabs.query({ currentWindow: true });
+      const tabs: OpenTabInfo[] = allTabs
+        .filter((t): t is chrome.tabs.Tab & { id: number; url: string } =>
+          typeof t.id === "number" && isSupportedTabUrl(t.url),
+        )
+        .map((t) => ({
+          tabId: t.id,
+          windowId: t.windowId,
+          title: t.title || t.url,
+          url: t.url,
+          active: Boolean(t.active),
+          favIconUrl: t.favIconUrl,
+        }));
+      return { ok: true, tabs };
+    }
+
+    case "SIDEPANEL_GET_PAGE_SELECTION": {
+      const tab = await getActiveTab();
+      if (!tab?.id || !isSupportedTabUrl(tab.url)) {
+        return { ok: true, selection: null };
+      }
+      try {
+        const selection = await sendTabMessage<PageSelectionInfo>(tab.id, {
+          type: "CONTENT_GET_SELECTION",
+        });
+        return {
+          ok: true,
+          selection: selection?.text?.trim() ? selection : null,
+        };
+      } catch {
+        return { ok: true, selection: null };
+      }
+    }
+
+    case "SIDEPANEL_CONSUME_CONTEXT_PROMPT": {
+      const payload = pendingContextPrompt || null;
+      pendingContextPrompt = undefined;
+      return { ok: true, contextPrompt: payload };
+    }
+
+    case "SIDEPANEL_SELECT_THREAD": {
+      selectActiveThread(message.threadId);
+      await persistActiveChatThreads();
+      emitThreadsUpdate();
+      return { ok: true, activeThreadId, threads: chatThreads, chatMessages };
+    }
+
+    case "SIDEPANEL_CREATE_THREAD": {
+      const now = Date.now();
+      const thread: ChatThread = {
+        id: createId("thread"),
+        title: message.title?.trim().slice(0, 80) || "New chat",
+        messages: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      chatThreads = [thread, ...chatThreads].slice(0, MAX_CHAT_THREADS);
+      activeThreadId = thread.id;
+      chatMessages = [];
+      pendingChatContinuation = undefined;
+      await persistActiveChatThreads();
+      emitThreadsUpdate();
+      return { ok: true, activeThreadId, threads: chatThreads, chatMessages };
+    }
+
+    case "SIDEPANEL_RENAME_THREAD": {
+      const nextTitle = message.title.trim().slice(0, 80);
+      if (nextTitle) {
+        chatThreads = chatThreads.map((t) =>
+          t.id === message.threadId
+            ? { ...t, title: nextTitle, updatedAt: Date.now() }
+            : t,
+        );
+        await persistActiveChatThreads();
+        emitThreadsUpdate();
+      }
+      return { ok: true, activeThreadId, threads: chatThreads };
+    }
+
+    case "SIDEPANEL_DELETE_THREAD": {
+      const remaining = chatThreads.filter((t) => t.id !== message.threadId);
+      if (remaining.length === 0) {
+        const now = Date.now();
+        const fresh: ChatThread = {
+          id: createId("thread"),
+          title: "New chat",
+          messages: [],
+          createdAt: now,
+          updatedAt: now,
+        };
+        chatThreads = [fresh];
+        activeThreadId = fresh.id;
+        chatMessages = [];
+      } else {
+        chatThreads = remaining;
+        if (activeThreadId === message.threadId) {
+          activeThreadId = remaining[0].id;
+          chatMessages = [...remaining[0].messages];
+        }
+      }
+      pendingChatContinuation = undefined;
+      await persistActiveChatThreads();
+      emitThreadsUpdate();
+      return { ok: true, activeThreadId, threads: chatThreads, chatMessages };
+    }
+
     case "SIDEPANEL_CLEAR_CHAT":
       chatMessages = [];
       pendingChatContinuation = undefined;
+      syncActiveThreadMessages();
       await enqueueChatMessagesClear();
+      await persistActiveChatThreads();
       notifySidePanel({
         type: "AGENT_CHAT_CLEARED",
+        threadId: activeThreadId,
       } satisfies BackgroundToSidePanelMessage);
+      emitThreadsUpdate();
       return { ok: true };
 
     case "SIDEPANEL_GET_STATE":
@@ -380,6 +623,8 @@ async function handleRuntimeMessage(
         modelRetryStatus,
         logs: logs.filter((entry) => !isHiddenActionLog(entry.message)),
         chatMessages,
+        threads: chatThreads,
+        activeThreadId,
         usage: usageSnapshot,
         workers: runningSession?.parallelWorkers || [],
       };
@@ -393,6 +638,7 @@ async function startTask(
   task: string,
   source: "chat" | "run",
   settings: AgentSettings,
+  options?: ChatSendOptions,
 ): Promise<void> {
   const submittedTask = task.trim();
   if (!submittedTask) {
@@ -410,20 +656,46 @@ async function startTask(
   const priorChatMessages = chatMessages.slice();
   const continuation = source === "chat" ? pendingChatContinuation : undefined;
   const allowChatMode = source === "chat" && !continuation;
+  const selectionBlock = options?.selection?.text?.trim()
+    ? `\n\n[User-selected text from ${options.selection.title || options.selection.url}]:\n"""\n${options.selection.text.trim().slice(0, 6_000)}\n"""`
+    : "";
+  const enrichedTask = `${submittedTask}${selectionBlock}`;
   const agentInstruction = continuation
-    ? buildContinuationInstruction(continuation, submittedTask)
+    ? buildContinuationInstruction(continuation, enrichedTask)
     : source === "chat"
-      ? buildContextualChatInstruction(priorChatMessages, submittedTask)
-      : submittedTask;
+      ? buildContextualChatInstruction(priorChatMessages, enrichedTask)
+      : enrichedTask;
   if (source === "chat") {
     pendingChatContinuation = undefined;
   }
-  appendChatMessage("user", submittedTask, "message", taskId);
+
+  const referencedTabMeta: Array<{ title: string; url: string }> = [];
+  const requestedTabIds = (options?.tabIds || []).filter(
+    (id): id is number => typeof id === "number",
+  );
+  const extraTabsToAdopt: chrome.tabs.Tab[] = [];
+  for (const tabId of requestedTabIds) {
+    const t = await getTabSafely(tabId);
+    if (t?.id && isSupportedTabUrl(t.url)) {
+      extraTabsToAdopt.push(t);
+      referencedTabMeta.push({ title: t.title || t.url || "", url: t.url || "" });
+    }
+  }
+  const userImages: AgentChatAttachment[] = (options?.images || []).slice(0, 4);
+
+  appendChatMessage("user", submittedTask, "message", taskId, {
+    attachments: userImages.map((img) => ({
+      id: img.id,
+      name: img.name,
+      type: img.type,
+    })),
+    referencedTabs: referencedTabMeta,
+  });
   try {
-    if (!settings.apiKey.trim()) {
+    if (!hasRequiredCredentials(settings)) {
       reportTaskError(
         taskId,
-        "Add an API key in Settings before running a task.",
+        "Add an API key (or configure a local Ollama/LM Studio URL) in Settings before running a task.",
       );
       return;
     }
@@ -444,11 +716,12 @@ async function startTask(
     if (!tab?.id || !isSupportedTabUrl(tab.url)) {
       if (source === "chat" && !continuation) {
         await answerDirectChat(
-          submittedTask,
+          enrichedTask,
           priorChatMessages,
           taskId,
           settings,
           taskAbortController.signal,
+          userImages,
         );
         return;
       }
@@ -459,6 +732,8 @@ async function startTask(
       return;
     }
 
+    // If user selected text or pasted images without referencing extra tabs or explicit browser automation,
+    // check if it's purely a direct selection/image Q&A in chat mode when no browser page action is requested.
     usageSnapshot = createEmptyUsageSnapshot(settings);
     runningSession = createRunningSession(
       taskId,
@@ -470,6 +745,21 @@ async function startTask(
       taskAbortController.signal,
       settings,
     );
+    // Adopt user-referenced @tabs into the session so the agent can read/switch between them.
+    for (const extraTab of extraTabsToAdopt) {
+      if (
+        typeof extraTab.id === "number" &&
+        extraTab.id !== tab.id &&
+        runningSession.tabs.length < MAX_TRACKED_TABS &&
+        !runningSession.tabs.some((existing) => existing.tabId === extraTab.id)
+      ) {
+        const adopted = addTrackedTab(runningSession, extraTab, "seed");
+        appendLog(
+          "info",
+          `Attached referenced tab ${adopted.alias}: ${extraTab.title || extraTab.url}`,
+        );
+      }
+    }
     await persistRunReport(runningSession.run);
     emitUsage();
     emitStatus();
@@ -519,7 +809,8 @@ async function startTask(
         "info",
         `Observed ${session.activeTabAlias}: ${observation.title || observation.url}`,
       );
-      const stagedFile = await loadStagedUploadFile();
+      const stagedFiles = await loadStagedUploadFiles();
+      const stagedFile = stagedFiles[0];
       const recentDownloads = await getRecentDownloadsForPrompt(
         MAX_DOWNLOADS_FOR_PROMPT,
       );
@@ -527,13 +818,18 @@ async function startTask(
       const screenshotContext = session.visionDisabled
         ? undefined
         : session.pendingScreenshot;
+      const stepUserImages =
+        step === 1 && !session.visionDisabled && userImages.length > 0
+          ? userImages
+          : undefined;
 
       if (
         settings.jev?.mode === "shadow" &&
         settings.jev.apiKey.trim() &&
         !documentContext &&
         !screenshotContext &&
-        !stagedFile
+        !stepUserImages &&
+        stagedFiles.length === 0
       ) {
         pendingModelRequestCount += 1;
         emitModelStatus();
@@ -584,9 +880,16 @@ async function startTask(
         document: documentContext,
         screenshot: screenshotContext,
         stagedFile: stagedFile ? toPromptStagedFile(stagedFile) : undefined,
+        stagedFiles: stagedFiles.map(toPromptStagedFile),
+        userImages: stepUserImages,
         downloads: recentDownloads,
         allowChatMode: allowChatMode && step === 1 && !jevProgress,
       };
+
+      const stepSettings =
+        screenshotContext || stepUserImages
+          ? resolveRoleSettings(settings, "synthesis")
+          : settings;
 
       let modelResponse: AgentModelResponse;
       {
@@ -596,26 +899,30 @@ async function startTask(
           let modelResult;
           try {
             modelResult = await requestModelStep(
-              settings,
+              stepSettings,
               messages,
               session.abortSignal,
             );
           } catch (error) {
-            if (!screenshotContext || !isVisionUnsupportedError(error)) {
+            if (
+              (!screenshotContext && !stepUserImages) ||
+              !isVisionUnsupportedError(error)
+            ) {
               throw error;
             }
             if (error instanceof ModelClientError && error.usage) {
-              recordUsageEvent(error.usage, settings);
+              recordUsageEvent(error.usage, stepSettings);
             }
             session.visionDisabled = true;
             session.pendingScreenshot = undefined;
             appendLog(
               "warning",
-              "The configured model rejected screenshot input. Retrying this step with text-only context; visual inspection is disabled for this run.",
+              "The configured model rejected image input. Retrying this step with text-only context; visual inspection is disabled for this run.",
             );
             messages = buildAgentMessages({
               ...promptArgs,
               screenshot: undefined,
+              userImages: undefined,
             });
             logPromptBeforeModelCall(step, messages);
             modelResult = await requestModelStep(
@@ -638,7 +945,7 @@ async function startTask(
               modelResult.response.thought_summary,
             );
           }
-          recordUsageEvent(modelResult.usage, settings);
+          recordUsageEvent(modelResult.usage, stepSettings);
           modelResponse = modelResult.response;
         } catch (error) {
           if (error instanceof ModelClientError && error.usage) {
@@ -1635,6 +1942,15 @@ async function handleSingleAction(
   }
 
   const result = await executeAction(session.activeTabId, action);
+  if (action.type === "extract" && result.ok && result.data) {
+    const extracted = result.data as ExtractedPageData;
+    session.run.extractedData = [
+      ...(session.run.extractedData || []),
+      extracted,
+    ].slice(-10);
+    session.run.updatedAt = Date.now();
+    await persistRunReport(session.run);
+  }
   return {
     ok: result.ok,
     message: result.message,
@@ -2762,12 +3078,13 @@ async function validateCompletionWithModel(
 
   for (let attempt = 1; ; attempt += 1) {
     try {
+      const synthesisSettings = resolveRoleSettings(settings, "synthesis");
       const result = await requestModelStep(
-        settings,
+        synthesisSettings,
         messages,
         session.abortSignal,
       );
-      recordUsageEvent(result.usage, settings);
+      recordUsageEvent(result.usage, synthesisSettings);
       const action = getPlannedActions(result.response)[0];
       return action.type === "done"
         ? {
@@ -2810,7 +3127,7 @@ async function summarizeTextWithModel(args: {
   instruction: string;
   signal: AbortSignal;
 }): Promise<string> {
-  const settings = args.settings;
+  const settings = resolveRoleSettings(args.settings, "synthesis");
   const messages: Array<{ role: "system" | "user"; content: string }> = [
     {
       role: "system",
@@ -2903,8 +3220,9 @@ async function resolvePdfSource(
   | { ok: false; message: string }
 > {
   if (action.fileId) {
-    const stagedFile = await loadStagedUploadFile();
-    if (!stagedFile || stagedFile.id !== action.fileId) {
+    const stagedFiles = await loadStagedUploadFiles();
+    const stagedFile = stagedFiles.find((file) => file.id === action.fileId);
+    if (!stagedFile) {
       return {
         ok: false,
         message: `Staged PDF file ${action.fileId} is not available.`,
@@ -3411,12 +3729,77 @@ function appendLog(
   } satisfies BackgroundToSidePanelMessage);
 }
 
+function selectActiveThread(threadId: string): void {
+  const found = chatThreads.find((t) => t.id === threadId);
+  if (!found) return;
+  activeThreadId = found.id;
+  chatMessages = [...found.messages];
+  pendingChatContinuation = undefined;
+}
+
+function syncActiveThreadMessages(): void {
+  const now = Date.now();
+  const exists = chatThreads.some((t) => t.id === activeThreadId);
+  if (!exists) {
+    chatThreads = [
+      {
+        id: activeThreadId || "thread-default",
+        title: deriveThreadTitle(chatMessages),
+        messages: [...chatMessages],
+        createdAt: now,
+        updatedAt: now,
+      },
+      ...chatThreads,
+    ].slice(0, MAX_CHAT_THREADS);
+    return;
+  }
+  chatThreads = chatThreads.map((thread) => {
+    if (thread.id !== activeThreadId) return thread;
+    const autoTitle =
+      thread.title === "New chat" || !thread.title.trim()
+        ? deriveThreadTitle(chatMessages)
+        : thread.title;
+    return {
+      ...thread,
+      title: autoTitle,
+      messages: [...chatMessages],
+      updatedAt: now,
+    };
+  });
+}
+
+function persistActiveChatThreads(): Promise<void> {
+  syncActiveThreadMessages();
+  const snapshotThreads = chatThreads.map((t) => ({
+    ...t,
+    messages: t.messages.map((m) => ({ ...m })),
+  }));
+  const currentId = activeThreadId;
+  chatMessageWriteQueue = chatMessageWriteQueue
+    .catch(() => undefined)
+    .then(() => saveChatThreads(snapshotThreads, currentId));
+  return chatMessageWriteQueue;
+}
+
+function emitThreadsUpdate(): void {
+  notifySidePanel({
+    type: "AGENT_THREADS_UPDATED",
+    threads: chatThreads,
+    activeThreadId,
+  } satisfies BackgroundToSidePanelMessage);
+}
+
 function appendChatMessage(
   role: AgentChatMessage["role"],
   content: string,
   kind: AgentChatMessage["kind"],
   runId?: string,
-): void {
+  extra?: {
+    attachments?: Array<{ id: string; name: string; type: string }>;
+    referencedTabs?: Array<{ title: string; url: string }>;
+    streaming?: boolean;
+  },
+): AgentChatMessage {
   const timestamp = Date.now();
   const message: AgentChatMessage = {
     id: createId("chat"),
@@ -3426,27 +3809,30 @@ function appendChatMessage(
     timestamp,
     runId,
     responseTimeMs:
-      role === "assistant"
+      role === "assistant" && !extra?.streaming
         ? getChatResponseTimeMs(chatMessages, runId, timestamp)
         : undefined,
+    ...(extra?.streaming ? { streaming: true } : {}),
+    ...(extra?.attachments?.length ? { attachments: extra.attachments } : {}),
+    ...(extra?.referencedTabs?.length
+      ? { referencedTabs: extra.referencedTabs }
+      : {}),
   };
 
   chatMessages = [...chatMessages, message].slice(-MAX_CHAT_MESSAGES);
-  void enqueueChatMessagesSave(chatMessages).catch((error: unknown) => {
-    console.warn("Could not persist chat messages.", error);
-  });
+  syncActiveThreadMessages();
+  if (!extra?.streaming) {
+    void persistActiveChatThreads().catch((error: unknown) => {
+      console.warn("Could not persist chat messages.", error);
+    });
+  }
   notifySidePanel({
     type: "AGENT_CHAT_MESSAGE",
     message,
+    threadId: activeThreadId,
   } satisfies BackgroundToSidePanelMessage);
-}
-
-function enqueueChatMessagesSave(messages: AgentChatMessage[]): Promise<void> {
-  const snapshot = messages.map((message) => ({ ...message }));
-  chatMessageWriteQueue = chatMessageWriteQueue
-    .catch(() => undefined)
-    .then(() => saveChatMessages(snapshot));
-  return chatMessageWriteQueue;
+  emitThreadsUpdate();
+  return message;
 }
 
 function enqueueChatMessagesClear(): Promise<void> {
@@ -3471,26 +3857,34 @@ async function answerDirectChat(
   taskId: string,
   settings: AgentSettings,
   signal: AbortSignal,
+  userImages: AgentChatAttachment[] = [],
 ): Promise<void> {
   directChatTaskId = taskId;
-  usageSnapshot = createEmptyUsageSnapshot(settings);
+  const synthesisSettings = resolveRoleSettings(settings, "synthesis");
+  usageSnapshot = createEmptyUsageSnapshot(synthesisSettings);
   emitUsage();
   emitStatus();
   appendLog(
     "info",
-    "Answering a conversational request without browser access.",
+    "Streaming conversational response without browser access.",
   );
+
+  const userContent: ChatMessage["content"] =
+    userImages.length > 0
+      ? [
+          { type: "text", text: instruction },
+          ...userImages.map((img) => ({
+            type: "image_url" as const,
+            image_url: { url: img.dataUrl, detail: "auto" as const },
+          })),
+        ]
+      : instruction;
 
   const messages: ChatMessage[] = [
     {
       role: "system",
-      content: [
-        "You are the conversational mode of a BYOK browser agent.",
-        "Answer the user directly without claiming to inspect or control a webpage.",
-        "Return strict JSON only using this schema:",
-        '{"mode":"chat","thought_summary":"short summary","risk_level":"low","action":{"type":"done","outcome":"completed","text":"the complete user-facing answer"}}',
-        "The action text may contain Markdown.",
-      ].join("\n"),
+      content:
+        "You are a helpful AI assistant inside a Chrome/Edge browser extension. Answer the user clearly and concisely in Markdown without claiming to inspect or control a webpage unless they pasted or selected text/images.",
     },
     ...priorMessages.map(
       (message): ChatMessage => ({
@@ -3498,38 +3892,84 @@ async function answerDirectChat(
         content: message.content,
       }),
     ),
-    { role: "user", content: instruction },
+    { role: "user", content: userContent },
   ];
 
+  const placeholder = appendChatMessage("assistant", "", "answer", taskId, {
+    streaming: true,
+  });
+
+  pendingModelRequestCount += 1;
+  emitModelStatus();
   try {
-    const result = await requestModelStep(settings, messages, signal);
-    recordUsageEvent(result.usage, settings);
+    const result = await requestStreamingText(
+      synthesisSettings,
+      messages,
+      (delta) => {
+        if (directChatTaskId !== taskId) return;
+        chatMessages = chatMessages.map((m) =>
+          m.id === placeholder.id
+            ? { ...m, content: `${m.content}${delta}` }
+            : m,
+        );
+        notifySidePanel({
+          type: "AGENT_CHAT_STREAM_DELTA",
+          messageId: placeholder.id,
+          delta,
+          threadId: activeThreadId,
+        } satisfies BackgroundToSidePanelMessage);
+      },
+      signal,
+    );
+    recordUsageEvent(result.usage, synthesisSettings);
     if (directChatTaskId !== taskId) {
       return;
     }
-    const doneAction = getPlannedActions(result.response).find(
-      (action) => action.type === "done",
+    const finalText = result.text || "I could not produce an answer.";
+    const finishedAt = Date.now();
+    chatMessages = chatMessages.map((m) =>
+      m.id === placeholder.id
+        ? {
+            ...m,
+            content: finalText,
+            streaming: false,
+            responseTimeMs: getChatResponseTimeMs(chatMessages, taskId, finishedAt),
+          }
+        : m,
     );
-    const answer = doneAction?.text || result.response.thought_summary;
-    appendChatMessage(
-      "assistant",
-      answer || "I could not produce an answer.",
-      "answer",
-      taskId,
-    );
-    appendLog("success", "Conversational response sent to Chat.");
+    notifySidePanel({
+      type: "AGENT_CHAT_STREAM_DELTA",
+      messageId: placeholder.id,
+      delta: "",
+      done: true,
+      threadId: activeThreadId,
+    } satisfies BackgroundToSidePanelMessage);
+    await persistActiveChatThreads();
+    emitThreadsUpdate();
+    appendLog("success", "Conversational response streamed to Chat.");
   } catch (error) {
     if (error instanceof ModelClientError && error.usage) {
-      recordUsageEvent(error.usage, settings);
+      recordUsageEvent(error.usage, synthesisSettings);
     }
+    // Remove empty streaming placeholder if it errored before tokens arrived
+    chatMessages = chatMessages.filter(
+      (m) => !(m.id === placeholder.id && !m.content.trim()),
+    );
     if (directChatTaskId === taskId) {
-      reportTaskError(
-        taskId,
-        getErrorMessage(error),
-        formatModelErrorDetails(error),
-      );
+      if (error instanceof ModelRequestCancelledError) {
+        await persistActiveChatThreads();
+        emitThreadsUpdate();
+      } else {
+        reportTaskError(
+          taskId,
+          getErrorMessage(error),
+          formatModelErrorDetails(error),
+        );
+      }
     }
   } finally {
+    pendingModelRequestCount = Math.max(0, pendingModelRequestCount - 1);
+    emitModelStatus();
     if (directChatTaskId === taskId) {
       directChatTaskId = undefined;
       emitStatus();

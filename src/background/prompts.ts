@@ -68,6 +68,8 @@ export function buildAgentMessages(args: {
   document?: FullPageDocument;
   screenshot?: PromptScreenshotInfo;
   stagedFile?: PromptStagedFileInfo;
+  stagedFiles?: PromptStagedFileInfo[];
+  userImages?: Array<{ name: string; dataUrl: string }>;
   downloads?: PromptDownloadInfo[];
   allowChatMode?: boolean;
   allowJevNavigation?: boolean;
@@ -82,6 +84,11 @@ export function buildAgentMessages(args: {
     args.observationTokenLimit,
     DEFAULT_SETTINGS.observationTokenLimit!,
   );
+  const allStagedFiles = args.stagedFiles?.length
+    ? args.stagedFiles
+    : args.stagedFile
+      ? [args.stagedFile]
+      : [];
   const currentContext = [
     formatAllowedResponseModes(Boolean(args.allowChatMode)),
     args.allowJevNavigation
@@ -91,8 +98,8 @@ export function buildAgentMessages(args: {
     args.tabs?.length
       ? `Tabs owned by this agent run (the only tabs you can use):\n${formatTabs(args.tabs, args.activeTabAlias)}`
       : "",
-    args.stagedFile
-      ? `Staged upload file:\n${formatStagedFile(args.stagedFile)}`
+    allStagedFiles.length > 0
+      ? `Staged upload file${allStagedFiles.length === 1 ? "" : "s"}:\n${allStagedFiles.map(formatStagedFile).join("\n")}`
       : "Staged upload file: none",
     args.downloads?.length
       ? `Recent downloads:\n${formatDownloads(args.downloads)}`
@@ -114,20 +121,34 @@ export function buildAgentMessages(args: {
           180,
         )} title=${quote(args.screenshot.title || "", 120)}`
       : "",
+    args.userImages?.length
+      ? `The user attached ${args.userImages.length} image${args.userImages.length === 1 ? "" : "s"} for visual Q&A (${args.userImages.map((img) => img.name).join(", ")}).`
+      : "",
     "",
     "Return the next response JSON now.",
   ]
     .filter(Boolean)
     .join("\n");
-  const currentContent: ChatMessageContent = args.screenshot
-    ? [
-        { type: "text", text: currentContext },
-        {
-          type: "image_url",
-          image_url: { url: args.screenshot.dataUrl, detail: "low" },
-        },
-      ]
-    : currentContext;
+  const imageParts: Array<{
+    type: "image_url";
+    image_url: { url: string; detail?: "low" | "high" | "auto" };
+  }> = [];
+  if (args.screenshot) {
+    imageParts.push({
+      type: "image_url",
+      image_url: { url: args.screenshot.dataUrl, detail: "low" },
+    });
+  }
+  for (const img of args.userImages || []) {
+    imageParts.push({
+      type: "image_url",
+      image_url: { url: img.dataUrl, detail: "auto" },
+    });
+  }
+  const currentContent: ChatMessageContent =
+    imageParts.length > 0
+      ? [{ type: "text", text: currentContext }, ...imageParts]
+      : currentContext;
 
   return [
     {

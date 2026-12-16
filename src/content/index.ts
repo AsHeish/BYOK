@@ -44,6 +44,15 @@ async function handleMessage(message: BackgroundToContentMessage) {
     return readFullPageDocument();
   }
 
+  if (message.type === "CONTENT_GET_SELECTION") {
+    const selection = window.getSelection()?.toString().trim() || "";
+    return {
+      text: selection.slice(0, 6_000),
+      url: location.href,
+      title: document.title || "",
+    };
+  }
+
   if (message.type === "CONTENT_CHECK_WAIT") {
     return checkWaitCondition(message.request);
   }

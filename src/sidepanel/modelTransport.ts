@@ -52,7 +52,15 @@ export function connectModelTransport(): () => void {
       controllers.set(message.requestId, controller);
       updateHeartbeat();
 
-      void performModelFetch(message, controller.signal)
+      void performModelFetch(message, controller.signal, (chunk) => {
+        if (!controller.signal.aborted) {
+          postPortMessage(port, {
+            type: "MODEL_TRANSPORT_STREAM_CHUNK",
+            requestId: message.requestId,
+            chunk,
+          });
+        }
+      })
         .then((response) => {
           if (!controller.signal.aborted) {
             postPortMessage(port, {
@@ -112,6 +120,7 @@ export function connectModelTransport(): () => void {
 async function performModelFetch(
   message: Extract<BackgroundToModelTransportMessage, { type: "MODEL_TRANSPORT_FETCH" }>,
   signal: AbortSignal,
+  onChunk?: (chunk: string) => void,
 ) {
   const response = await fetch(message.endpoint, {
     method: "POST",
@@ -119,6 +128,35 @@ async function performModelFetch(
     headers: message.headers,
     body: message.body,
   });
+  if (message.stream && response.ok && response.body && onChunk) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let fullText = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const text = decoder.decode(value, { stream: true });
+        if (text) {
+          fullText += text;
+          onChunk(text);
+        }
+      }
+      const trailing = decoder.decode();
+      if (trailing) {
+        fullText += trailing;
+        onChunk(trailing);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return {
+      ok: response.ok,
+      status: response.status,
+      statusText: response.statusText,
+      responseText: fullText,
+    };
+  }
   return {
     ok: response.ok,
     status: response.status,

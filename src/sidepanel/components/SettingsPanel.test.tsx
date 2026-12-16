@@ -240,7 +240,15 @@ describe("Jev settings", () => {
 
   it("offers only LLM providers and no separate planner selector", async () => {
     await renderSettings({ ...DEFAULT_SETTINGS, jev: { mode: "fast", apiKey: "jev-key" } });
-    expect(Array.from(providerSelect().options).map((option) => option.value)).toEqual(["openai", "gemini", "groq", "custom"]);
+    expect(Array.from(providerSelect().options).map((option) => option.value)).toEqual([
+      "openai",
+      "anthropic",
+      "gemini",
+      "groq",
+      "ollama",
+      "lmstudio",
+      "custom",
+    ]);
     expect(providerSelect().value).toBe("openai");
     expect(container.textContent).not.toContain("LLM planner provider");
     expect(container.textContent).not.toContain("Jev Only");

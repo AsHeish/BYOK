@@ -8,7 +8,8 @@ import {
   SquareTerminal,
   Sun
 } from "lucide-react";
-import { DEFAULT_SETTINGS } from "../shared/defaults";
+import { DEFAULT_SETTINGS, hasRequiredCredentials } from "../shared/defaults";
+import { createId } from "../shared/ids";
 import {
   RUN_REPORTS_KEY,
   clearRunReports,
@@ -23,7 +24,11 @@ import type {
   AgentSettings,
   AgentUsageSnapshot,
   BackgroundToSidePanelMessage,
+  ChatSendOptions,
+  ChatThread,
   ModelRetryStatus,
+  OpenTabInfo,
+  PageSelectionInfo,
   ParallelWorkerStatus,
   RunReport,
   SidePanelToBackgroundMessage
@@ -43,6 +48,12 @@ export function App() {
   const [settings, setSettings] = useState<AgentSettings>(DEFAULT_SETTINGS);
   const [logs, setLogs] = useState<AgentLogEntry[]>([]);
   const [chatMessages, setChatMessages] = useState<AgentChatMessage[]>([]);
+  const [threads, setThreads] = useState<ChatThread[]>([]);
+  const [activeThreadId, setActiveThreadId] = useState<string>("thread-default");
+  const [incomingSelection, setIncomingSelection] = useState<PageSelectionInfo | undefined>();
+  const [incomingPrompt, setIncomingPrompt] = useState<
+    { id: string; prompt: string; selection?: PageSelectionInfo; autoSend?: boolean } | undefined
+  >();
   const [usage, setUsage] = useState<AgentUsageSnapshot>(createEmptyUsageSnapshot());
   const [reports, setReports] = useState<RunReport[]>([]);
   const [running, setRunning] = useState(false);
@@ -63,10 +74,32 @@ export function App() {
         setModelRetryStatus(state.modelRetryStatus);
         setLogs(filterHiddenActionLogs(state.logs));
         setChatMessages(state.chatMessages || []);
+        if (state.threads) setThreads(state.threads);
+        if (state.activeThreadId) setActiveThreadId(state.activeThreadId);
         setUsage(state.usage || createEmptyUsageSnapshot());
         setWorkers(state.workers || []);
       }
     });
+    void sendBackgroundMessage({ type: "SIDEPANEL_CONSUME_CONTEXT_PROMPT" })
+      .then((res) => {
+        if (
+          res &&
+          typeof res === "object" &&
+          "contextPrompt" in res &&
+          res.contextPrompt &&
+          typeof res.contextPrompt === "object"
+        ) {
+          const cp = res.contextPrompt as {
+            prompt: string;
+            selection?: PageSelectionInfo;
+            autoSend?: boolean;
+          };
+          setView("chat");
+          setIncomingPrompt({ id: createId("ctx"), ...cp });
+          if (cp.selection) setIncomingSelection(cp.selection);
+        }
+      })
+      .catch(() => undefined);
 
     const listener = (message: BackgroundToSidePanelMessage) => {
       if (message.type === "AGENT_LOG") {
@@ -75,10 +108,47 @@ export function App() {
         }
       }
       if (message.type === "AGENT_CHAT_MESSAGE") {
-        setChatMessages((current) => [...current, message.message].slice(-100));
+        setChatMessages((current) => {
+          const exists = current.some((m) => m.id === message.message.id);
+          if (exists) {
+            return current.map((m) =>
+              m.id === message.message.id ? message.message : m,
+            );
+          }
+          return [...current, message.message].slice(-100);
+        });
+      }
+      if (message.type === "AGENT_CHAT_STREAM_DELTA") {
+        setChatMessages((current) =>
+          current.map((m) =>
+            m.id === message.messageId
+              ? {
+                  ...m,
+                  content: `${m.content}${message.delta}`,
+                  streaming: message.done ? false : true,
+                }
+              : m,
+          ),
+        );
       }
       if (message.type === "AGENT_CHAT_CLEARED") {
         setChatMessages([]);
+      }
+      if (message.type === "AGENT_THREADS_UPDATED") {
+        setThreads(message.threads);
+        setActiveThreadId(message.activeThreadId);
+      }
+      if (message.type === "AGENT_CONTEXT_PROMPT") {
+        setView("chat");
+        setIncomingPrompt({
+          id: createId("ctx"),
+          prompt: message.prompt,
+          selection: message.selection,
+          autoSend: message.autoSend,
+        });
+        if (message.selection) {
+          setIncomingSelection(message.selection);
+        }
       }
       if (message.type === "AGENT_STATUS") {
         setRunning(message.running);
@@ -142,9 +212,9 @@ export function App() {
     return () => window.clearInterval(intervalId);
   }, [running]);
 
-  const hasApiKey = useMemo(
-    () => settings.apiKey.trim().length > 0,
-    [settings.apiKey],
+  const isConfigured = useMemo(
+    () => hasRequiredCredentials(settings),
+    [settings],
   );
   const theme = settings.theme;
 
@@ -167,9 +237,9 @@ export function App() {
     await saveSettings(nextSettings);
   }
 
-  async function handleRun(task: string) {
+  async function handleRun(task: string, options?: ChatSendOptions) {
     setNotice(undefined);
-    const response = await sendBackgroundMessage({ type: "SIDEPANEL_RUN_TASK", task, settings });
+    const response = await sendBackgroundMessage({ type: "SIDEPANEL_RUN_TASK", task, settings, options });
     const error = getResponseError(response);
     if (error) {
       setNotice(error);
@@ -177,13 +247,66 @@ export function App() {
     }
   }
 
-  async function handleChat(message: string) {
+  async function handleChat(message: string, options?: ChatSendOptions) {
     setNotice(undefined);
-    const response = await sendBackgroundMessage({ type: "SIDEPANEL_SEND_CHAT", message, settings });
+    const response = await sendBackgroundMessage({ type: "SIDEPANEL_SEND_CHAT", message, settings, options });
     const error = getResponseError(response);
     if (error) {
       setNotice(error);
       throw new Error(error);
+    }
+  }
+
+  async function handleListOpenTabs(): Promise<OpenTabInfo[]> {
+    const res = await sendBackgroundMessage({ type: "SIDEPANEL_LIST_OPEN_TABS" });
+    if (res && typeof res === "object" && "tabs" in res && Array.isArray(res.tabs)) {
+      return res.tabs as OpenTabInfo[];
+    }
+    return [];
+  }
+
+  async function handleGetPageSelection(): Promise<PageSelectionInfo | null> {
+    const res = await sendBackgroundMessage({ type: "SIDEPANEL_GET_PAGE_SELECTION" });
+    if (res && typeof res === "object" && "selection" in res) {
+      return (res.selection as PageSelectionInfo | null) || null;
+    }
+    return null;
+  }
+
+  async function handleSelectThread(threadId: string) {
+    const res = await sendBackgroundMessage({ type: "SIDEPANEL_SELECT_THREAD", threadId });
+    if (res && typeof res === "object") {
+      const data = res as { activeThreadId?: string; threads?: ChatThread[]; chatMessages?: AgentChatMessage[] };
+      if (data.threads) setThreads(data.threads);
+      if (data.activeThreadId) setActiveThreadId(data.activeThreadId);
+      if (data.chatMessages) setChatMessages(data.chatMessages);
+    }
+  }
+
+  async function handleCreateThread() {
+    const res = await sendBackgroundMessage({ type: "SIDEPANEL_CREATE_THREAD" });
+    if (res && typeof res === "object") {
+      const data = res as { activeThreadId?: string; threads?: ChatThread[]; chatMessages?: AgentChatMessage[] };
+      if (data.threads) setThreads(data.threads);
+      if (data.activeThreadId) setActiveThreadId(data.activeThreadId);
+      setChatMessages(data.chatMessages || []);
+    }
+  }
+
+  async function handleRenameThread(threadId: string, title: string) {
+    const res = await sendBackgroundMessage({ type: "SIDEPANEL_RENAME_THREAD", threadId, title });
+    if (res && typeof res === "object" && "threads" in res && Array.isArray(res.threads)) {
+      setThreads(res.threads as ChatThread[]);
+    }
+  }
+
+  async function handleDeleteThread(threadId: string) {
+    const res = await sendBackgroundMessage({ type: "SIDEPANEL_DELETE_THREAD", threadId });
+    if (res && typeof res === "object") {
+      const data = res as { activeThreadId?: string; threads?: ChatThread[]; chatMessages?: AgentChatMessage[] };
+      if (data.threads) setThreads(data.threads);
+      if (data.activeThreadId) setActiveThreadId(data.activeThreadId);
+      if (data.chatMessages) setChatMessages(data.chatMessages);
     }
   }
 
@@ -239,8 +362,8 @@ export function App() {
           </span>
           <h1>BYOK Agent</h1>
           <p className="status-pill">
-            <span className={`status-dot ${hasApiKey ? "ready" : "needs-settings"}`} />
-            {hasApiKey ? "Ready" : "Needs settings"}
+            <span className={`status-dot ${running ? "running" : isConfigured ? "ready" : "needs-settings"}`} />
+            {running ? "Running" : isConfigured ? "Ready" : "Needs setup"}
           </p>
         </div>
         <div className="top-actions">
@@ -290,15 +413,27 @@ export function App() {
         {view === "chat" ? (
           <ChatPanel
             messages={chatMessages}
+            threads={threads}
+            activeThreadId={activeThreadId}
             currentLog={logs[logs.length - 1]}
             workers={workers}
             running={running}
             waitingForModel={waitingForModel}
             modelRetryStatus={modelRetryStatus}
-            disabled={!hasApiKey}
+            disabled={!isConfigured}
             model={settings.model}
+            synthesisModel={settings.synthesisModel}
             jevMode={settings.jev?.mode}
             hasJevKey={Boolean(settings.jev?.apiKey.trim())}
+            incomingSelection={incomingSelection}
+            incomingPrompt={incomingPrompt}
+            onClearIncomingSelection={() => setIncomingSelection(undefined)}
+            onListOpenTabs={handleListOpenTabs}
+            onGetPageSelection={handleGetPageSelection}
+            onSelectThread={handleSelectThread}
+            onCreateThread={handleCreateThread}
+            onRenameThread={handleRenameThread}
+            onDeleteThread={handleDeleteThread}
             onSend={handleChat}
             onRerun={handleChat}
             onStop={handleStop}
@@ -351,6 +486,8 @@ function isAgentState(value: unknown): value is {
   modelRetryStatus?: ModelRetryStatus;
   logs: AgentLogEntry[];
   chatMessages?: AgentChatMessage[];
+  threads?: ChatThread[];
+  activeThreadId?: string;
   usage?: AgentUsageSnapshot;
   workers?: ParallelWorkerStatus[];
 } {

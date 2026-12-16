@@ -60,7 +60,15 @@ describe("task configuration snapshot", () => {
     await act(async () => root.render(<App />));
     await act(async () => button("Settings").click());
     const provider = Array.from(container.querySelectorAll("select")).find((select) => select.closest("label")?.textContent?.startsWith("Provider"))!;
-    expect(Array.from(provider.options).map((option) => option.value)).toEqual(["openai", "gemini", "groq", "custom"]);
+    expect(Array.from(provider.options).map((option) => option.value)).toEqual([
+      "openai",
+      "anthropic",
+      "gemini",
+      "groq",
+      "ollama",
+      "lmstudio",
+      "custom",
+    ]);
     await act(async () => button("Fast").click());
     await act(async () => button("Chat").click());
     expect(container.querySelector('[aria-label="Jev capabilities"]')?.textContent).toContain("Jev Fast + LLM");

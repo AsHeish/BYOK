@@ -1,8 +1,13 @@
-export function buildModelsUrl(apiBaseUrl: string): string {
+import type { Provider } from "../shared/types";
+
+export function buildModelsUrl(apiBaseUrl: string, provider?: Provider): string {
   const url = new URL(apiBaseUrl.trim());
   url.pathname = url.pathname
     .replace(/\/+$/, "")
-    .replace(/\/(chat\/completions|responses)$/, "");
+    .replace(/\/(chat\/completions|responses|messages)$/, "");
+  if (provider === "anthropic" && !url.pathname.endsWith("/v1")) {
+    url.pathname = `${url.pathname}/v1`;
+  }
   url.pathname = `${url.pathname}/models`;
   return url.toString();
 }
@@ -11,9 +16,19 @@ export async function fetchProviderModels(
   apiBaseUrl: string,
   apiKey: string,
   signal?: AbortSignal,
+  provider?: Provider,
 ): Promise<string[]> {
-  const response = await fetch(buildModelsUrl(apiBaseUrl), {
-    headers: { Authorization: `Bearer ${apiKey.trim()}` },
+  const trimmedKey = apiKey.trim();
+  const headers: Record<string, string> = {};
+  if (provider === "anthropic") {
+    if (trimmedKey) headers["x-api-key"] = trimmedKey;
+    headers["anthropic-version"] = "2023-06-01";
+    headers["anthropic-dangerous-direct-browser-access"] = "true";
+  } else if (trimmedKey) {
+    headers.Authorization = `Bearer ${trimmedKey}`;
+  }
+  const response = await fetch(buildModelsUrl(apiBaseUrl, provider), {
+    headers,
     signal,
   });
   if (!response.ok) {

@@ -1,4 +1,11 @@
-export type Provider = "openai" | "gemini" | "groq" | "custom";
+export type Provider =
+  | "openai"
+  | "anthropic"
+  | "gemini"
+  | "groq"
+  | "ollama"
+  | "lmstudio"
+  | "custom";
 export type OpenAiApi = "responses" | "chat";
 export type PromptCacheMode = "auto" | "on" | "off";
 
@@ -30,6 +37,7 @@ export interface AgentSettings {
   apiBaseUrl: string;
   apiKey: string;
   model: string;
+  synthesisModel?: string;
   openAiApi?: OpenAiApi;
   maxSteps: number;
   observationTokenLimit?: number;
@@ -53,6 +61,7 @@ export interface AiConfigurationProfile {
   apiBaseUrl: string;
   apiKey: string;
   model: string;
+  synthesisModel?: string;
   openAiApi?: OpenAiApi;
   maxSteps: number;
   observationTokenLimit?: number;
@@ -303,6 +312,7 @@ export interface RunReport {
   requirements: RunRequirement[];
   evidence: RunEvidence[];
   findings: RunFinding[];
+  extractedData?: ExtractedPageData[];
   finalReport?: string;
   failureReason?: string;
   usage: AgentUsageSnapshot;
@@ -440,6 +450,36 @@ export interface ModelRetryStatus {
   maxAttempts: number;
 }
 
+export interface OpenTabInfo {
+  tabId: number;
+  windowId?: number;
+  title: string;
+  url: string;
+  active: boolean;
+  favIconUrl?: string;
+}
+
+export interface PageSelectionInfo {
+  text: string;
+  url: string;
+  title: string;
+}
+
+export interface ChatThread {
+  id: string;
+  title: string;
+  messages: AgentChatMessage[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AgentChatAttachment {
+  id: string;
+  name: string;
+  type: string;
+  dataUrl: string;
+}
+
 export interface AgentChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -448,6 +488,9 @@ export interface AgentChatMessage {
   timestamp: number;
   runId?: string;
   responseTimeMs?: number;
+  streaming?: boolean;
+  attachments?: Array<{ id: string; name: string; type: string }>;
+  referencedTabs?: Array<{ title: string; url: string }>;
 }
 
 export interface SafetyDecision {
@@ -457,9 +500,26 @@ export interface SafetyDecision {
   reason: string;
 }
 
+export interface ChatSendOptions {
+  tabIds?: number[];
+  selection?: PageSelectionInfo;
+  images?: AgentChatAttachment[];
+  threadId?: string;
+}
+
 export type SidePanelToBackgroundMessage =
-  | { type: "SIDEPANEL_SEND_CHAT"; message: string; settings: AgentSettings }
-  | { type: "SIDEPANEL_RUN_TASK"; task: string; settings: AgentSettings }
+  | {
+      type: "SIDEPANEL_SEND_CHAT";
+      message: string;
+      settings: AgentSettings;
+      options?: ChatSendOptions;
+    }
+  | {
+      type: "SIDEPANEL_RUN_TASK";
+      task: string;
+      settings: AgentSettings;
+      options?: ChatSendOptions;
+    }
   | {
       type: "SIDEPANEL_TEST_MODEL_CONNECTION";
       settings: AgentSettings;
@@ -468,13 +528,38 @@ export type SidePanelToBackgroundMessage =
   | { type: "SIDEPANEL_STOP_TASK" }
   | { type: "SIDEPANEL_STOP_WORKER"; workerId: string }
   | { type: "SIDEPANEL_FOCUS_TAB"; tabId: number }
-  | { type: "SIDEPANEL_CLEAR_CHAT" }
+  | { type: "SIDEPANEL_LIST_OPEN_TABS" }
+  | { type: "SIDEPANEL_GET_PAGE_SELECTION" }
+  | { type: "SIDEPANEL_CLEAR_CHAT"; threadId?: string }
+  | { type: "SIDEPANEL_SELECT_THREAD"; threadId: string }
+  | { type: "SIDEPANEL_CREATE_THREAD"; title?: string }
+  | { type: "SIDEPANEL_RENAME_THREAD"; threadId: string; title: string }
+  | { type: "SIDEPANEL_DELETE_THREAD"; threadId: string }
+  | { type: "SIDEPANEL_CONSUME_CONTEXT_PROMPT" }
   | { type: "SIDEPANEL_GET_STATE" };
 
 export type BackgroundToSidePanelMessage =
   | { type: "AGENT_LOG"; entry: AgentLogEntry }
-  | { type: "AGENT_CHAT_MESSAGE"; message: AgentChatMessage }
-  | { type: "AGENT_CHAT_CLEARED" }
+  | { type: "AGENT_CHAT_MESSAGE"; message: AgentChatMessage; threadId?: string }
+  | {
+      type: "AGENT_CHAT_STREAM_DELTA";
+      messageId: string;
+      delta: string;
+      done?: boolean;
+      threadId?: string;
+    }
+  | { type: "AGENT_CHAT_CLEARED"; threadId?: string }
+  | {
+      type: "AGENT_THREADS_UPDATED";
+      threads: ChatThread[];
+      activeThreadId: string;
+    }
+  | {
+      type: "AGENT_CONTEXT_PROMPT";
+      prompt: string;
+      selection?: PageSelectionInfo;
+      autoSend?: boolean;
+    }
   | { type: "AGENT_STATUS"; running: boolean; taskId?: string }
   | { type: "AGENT_MODEL_STATUS"; waiting: boolean }
   | { type: "AGENT_MODEL_RETRY_STATUS"; status: ModelRetryStatus | null }
@@ -485,10 +570,12 @@ export type BackgroundToContentMessage =
   | { type: "CONTENT_OBSERVE"; observationTokenLimit?: number }
   | { type: "CONTENT_EXECUTE"; action: AgentAction }
   | { type: "CONTENT_READ_PAGE" }
+  | { type: "CONTENT_GET_SELECTION" }
   | { type: "CONTENT_CHECK_WAIT"; request: ContentWaitCheckRequest };
 
 export type ContentToBackgroundResponse =
   | PageObservation
   | ContentActionResult
   | FullPageDocument
+  | PageSelectionInfo
   | ContentWaitCheckResult;

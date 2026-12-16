@@ -7,11 +7,18 @@ export interface ModelTransportFetchRequest {
   endpoint: string;
   headers: Record<string, string>;
   body: string;
+  stream?: boolean;
 }
 
 export interface ModelTransportCancelRequest {
   type: "MODEL_TRANSPORT_CANCEL";
   requestId: string;
+}
+
+export interface ModelTransportStreamChunk {
+  type: "MODEL_TRANSPORT_STREAM_CHUNK";
+  requestId: string;
+  chunk: string;
 }
 
 export interface ModelTransportFetchResult {
@@ -40,6 +47,7 @@ export type BackgroundToModelTransportMessage =
   | ModelTransportCancelRequest;
 
 export type ModelTransportToBackgroundMessage =
+  | ModelTransportStreamChunk
   | ModelTransportFetchResult
   | ModelTransportFetchError
   | ModelTransportHeartbeat;

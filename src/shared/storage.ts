@@ -5,15 +5,20 @@ import {
   MAX_CHAT_MESSAGES,
   MAX_CHAT_SUGGESTIONS,
   MAX_CHAT_SUGGESTION_CHARS,
+  MAX_CHAT_THREADS,
   MAX_REQUEST_TIMEOUT_SECONDS,
+  MAX_STAGED_FILES,
   MIN_REQUEST_TIMEOUT_SECONDS,
   normalizePositiveInteger,
 } from "./defaults";
+import { createId } from "./ids";
 import type {
   AgentChatMessage,
   AgentSettings,
   AgentUsageSnapshot,
   AiConfigurationProfile,
+  ChatThread,
+  ExtractedPageData,
   JevSettings,
   JevUsageSnapshot,
   OpenAiApi,
@@ -32,11 +37,14 @@ import type {
 const SETTINGS_KEY = "byokAgentSettings";
 const TASK_DRAFT_KEY = "byokAgentTaskDraft";
 const CHAT_MESSAGES_KEY = "byokAgentChatMessages";
+const CHAT_THREADS_KEY = "byokAgentChatThreads";
+const ACTIVE_CHAT_THREAD_KEY = "byokAgentActiveChatThreadId";
 const CHAT_SUGGESTIONS_KEY = "byokAgentChatSuggestions";
 const CONFIG_PROFILES_KEY = "byokAgentConfigProfiles";
 // Placeholder profile seeded by retired Jev Only builds; never shown or imported.
 const LEGACY_JEV_PROFILE_ID = "profile-jev-default";
 const STAGED_UPLOAD_FILE_KEY = "byokAgentStagedUploadFile";
+const STAGED_UPLOAD_FILES_KEY = "byokAgentStagedUploadFiles";
 export const RUN_REPORTS_KEY = "byokAgentRunReports";
 const MIN_MAX_STEPS = 1;
 const LEGACY_DEFAULT_MAX_STEPS = new Set([12, 30]);
@@ -45,6 +53,7 @@ const MAX_RUN_REPORT_STORAGE_CHARS = 2_000_000;
 const MAX_REQUIREMENTS_PER_RUN = 200;
 const MAX_EVIDENCE_PER_RUN = 400;
 const MAX_FINDINGS_PER_RUN = 200;
+const MAX_EXTRACTED_DATA_PER_RUN = 10;
 const MAX_FINAL_REPORT_CHARS = 60_000;
 const MAX_FINDING_TEXT_CHARS = 8_000;
 const MAX_EVIDENCE_SUMMARY_CHARS = 1_000;
@@ -55,8 +64,11 @@ const CONFIGURATION_PROFILE_EXPORT_VERSION = 1;
 function normalizeProvider(value: unknown): Provider {
   if (
     value === "openai" ||
+    value === "anthropic" ||
     value === "gemini" ||
     value === "groq" ||
+    value === "ollama" ||
+    value === "lmstudio" ||
     value === "custom"
   ) {
     return value;
@@ -130,6 +142,7 @@ export async function loadSettings(): Promise<AgentSettings> {
     ),
     apiKey: String(raw?.apiKey || ""),
     model: String(raw?.model || DEFAULT_SETTINGS.model),
+    synthesisModel: optionalString(raw?.synthesisModel),
     openAiApi: normalizeOpenAiApi(raw?.openAiApi),
     maxSteps: normalizeStoredMaxSteps(raw?.maxSteps),
     observationTokenLimit: normalizePositiveInteger(
@@ -177,6 +190,7 @@ export async function saveSettings(settings: AgentSettings): Promise<void> {
     [SETTINGS_KEY]: {
       ...settings,
       apiBaseUrl: settings.apiBaseUrl.replace(/\/+$/, ""),
+      synthesisModel: optionalString(settings.synthesisModel),
       openAiApi: normalizeOpenAiApi(settings.openAiApi),
       maxSteps: clampMaxSteps(settings.maxSteps),
       observationTokenLimit: normalizePositiveInteger(
@@ -257,23 +271,127 @@ export async function resetChatSuggestions(): Promise<string[]> {
   return [...DEFAULT_CHAT_SUGGESTIONS];
 }
 
+export async function loadChatThreads(): Promise<{
+  threads: ChatThread[];
+  activeThreadId: string;
+}> {
+  const [threadsStored, activeStored, legacyStored] = await Promise.all([
+    chrome.storage.local.get(CHAT_THREADS_KEY),
+    chrome.storage.local.get(ACTIVE_CHAT_THREAD_KEY),
+    chrome.storage.local.get(CHAT_MESSAGES_KEY),
+  ]);
+  let threads = normalizeChatThreads(threadsStored[CHAT_THREADS_KEY]);
+  if (threads.length === 0) {
+    const legacyMessages = normalizeChatMessages(
+      legacyStored[CHAT_MESSAGES_KEY],
+    );
+    const now = Date.now();
+    const initial: ChatThread = {
+      id: "thread-default",
+      title: deriveThreadTitle(legacyMessages),
+      messages: legacyMessages,
+      createdAt: legacyMessages[0]?.timestamp || now,
+      updatedAt: legacyMessages.at(-1)?.timestamp || now,
+    };
+    threads = [initial];
+  }
+  const storedActive = optionalString(activeStored[ACTIVE_CHAT_THREAD_KEY]);
+  const activeThreadId =
+    storedActive && threads.some((t) => t.id === storedActive)
+      ? storedActive
+      : threads[0].id;
+  return { threads, activeThreadId };
+}
+
+export async function saveChatThreads(
+  threads: ChatThread[],
+  activeThreadId: string,
+): Promise<void> {
+  const normalized = normalizeChatThreads(threads);
+  const active =
+    normalized.find((t) => t.id === activeThreadId) || normalized[0];
+  await chrome.storage.local.set({
+    [CHAT_THREADS_KEY]: normalized,
+    [ACTIVE_CHAT_THREAD_KEY]: active?.id || "",
+    [CHAT_MESSAGES_KEY]: active?.messages || [],
+  });
+}
+
+export function deriveThreadTitle(messages: AgentChatMessage[]): string {
+  const firstUser = messages.find((m) => m.role === "user");
+  if (!firstUser) return "New chat";
+  const compact = firstUser.content.replace(/\s+/g, " ").trim();
+  return compact.length > 42 ? `${compact.slice(0, 41)}…` : compact || "New chat";
+}
+
+export async function loadStagedUploadFiles(): Promise<StagedUploadFile[]> {
+  const [multiStored, singleStored] = await Promise.all([
+    chrome.storage.local.get(STAGED_UPLOAD_FILES_KEY),
+    chrome.storage.local.get(STAGED_UPLOAD_FILE_KEY),
+  ]);
+  const list = Array.isArray(multiStored[STAGED_UPLOAD_FILES_KEY])
+    ? (multiStored[STAGED_UPLOAD_FILES_KEY] as unknown[])
+        .map(normalizeStagedUploadFile)
+        .filter((f): f is StagedUploadFile => Boolean(f))
+        .slice(0, MAX_STAGED_FILES)
+    : [];
+  if (list.length > 0) return list;
+  const legacy = normalizeStagedUploadFile(
+    singleStored[STAGED_UPLOAD_FILE_KEY],
+  );
+  return legacy ? [legacy] : [];
+}
+
+export async function saveStagedUploadFiles(
+  files: StagedUploadFile[],
+): Promise<StagedUploadFile[]> {
+  const normalized = files
+    .map(normalizeStagedUploadFile)
+    .filter((f): f is StagedUploadFile => Boolean(f))
+    .slice(0, MAX_STAGED_FILES);
+  await chrome.storage.local.set({
+    [STAGED_UPLOAD_FILES_KEY]: normalized,
+    [STAGED_UPLOAD_FILE_KEY]: normalized[0] || null,
+  });
+  return normalized;
+}
+
+export async function addStagedUploadFile(
+  file: StagedUploadFile,
+): Promise<StagedUploadFile[]> {
+  const existing = await loadStagedUploadFiles();
+  const next = [file, ...existing.filter((item) => item.id !== file.id)].slice(
+    0,
+    MAX_STAGED_FILES,
+  );
+  return saveStagedUploadFiles(next);
+}
+
+export async function removeStagedUploadFile(
+  fileId: string,
+): Promise<StagedUploadFile[]> {
+  const existing = await loadStagedUploadFiles();
+  return saveStagedUploadFiles(existing.filter((item) => item.id !== fileId));
+}
+
 export async function loadStagedUploadFile(): Promise<
   StagedUploadFile | undefined
 > {
-  const stored = await chrome.storage.local.get(STAGED_UPLOAD_FILE_KEY);
-  return normalizeStagedUploadFile(stored[STAGED_UPLOAD_FILE_KEY]);
+  const files = await loadStagedUploadFiles();
+  return files[0];
 }
 
 export async function saveStagedUploadFile(
   file: StagedUploadFile,
 ): Promise<void> {
-  await chrome.storage.local.set({
-    [STAGED_UPLOAD_FILE_KEY]: file,
-  });
+  await saveStagedUploadFiles([file]);
 }
 
 export async function clearStagedUploadFile(): Promise<void> {
-  await chrome.storage.local.remove(STAGED_UPLOAD_FILE_KEY);
+  await chrome.storage.local.remove([
+    STAGED_UPLOAD_FILE_KEY,
+    STAGED_UPLOAD_FILES_KEY,
+  ]);
 }
 
 export async function loadRunReports(): Promise<RunReport[]> {
@@ -476,6 +594,7 @@ export function applyConfigurationProfile(
     apiBaseUrl: profile.apiBaseUrl,
     apiKey: profile.apiKey,
     model: profile.model,
+    synthesisModel: optionalString(profile.synthesisModel),
     openAiApi: normalizeOpenAiApi(profile.openAiApi),
     maxSteps: profile.maxSteps,
     observationTokenLimit: normalizePositiveInteger(
@@ -522,6 +641,7 @@ function normalizeProfiles(value: unknown): AiConfigurationProfile[] {
         ).replace(/\/+$/, ""),
         apiKey: String(raw.apiKey || ""),
         model: String(raw.model || DEFAULT_SETTINGS.model),
+        synthesisModel: optionalString(raw.synthesisModel),
         openAiApi: normalizeOpenAiApi(raw.openAiApi),
         maxSteps: normalizeStoredMaxSteps(raw.maxSteps),
         observationTokenLimit: normalizePositiveInteger(
@@ -575,6 +695,7 @@ function createConfigurationProfile(
     apiBaseUrl: settings.apiBaseUrl.replace(/\/+$/, ""),
     apiKey: settings.apiKey,
     model: settings.model,
+    synthesisModel: optionalString(settings.synthesisModel),
     openAiApi: normalizeOpenAiApi(settings.openAiApi),
     maxSteps: clampMaxSteps(settings.maxSteps),
     observationTokenLimit: normalizePositiveInteger(
@@ -655,6 +776,36 @@ function normalizeStagedUploadFile(
   };
 }
 
+function normalizeChatThreads(value: unknown): ChatThread[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  return value
+    .map((entry): ChatThread | undefined => {
+      if (!entry || typeof entry !== "object") return undefined;
+      const raw = entry as Partial<ChatThread>;
+      const id = String(raw.id || "").trim() || createId("thread");
+      if (seen.has(id)) return undefined;
+      seen.add(id);
+      const messages = normalizeChatMessages(raw.messages);
+      const title =
+        String(raw.title || "").trim().slice(0, 80) ||
+        deriveThreadTitle(messages);
+      const now = Date.now();
+      return {
+        id: id.slice(0, 120),
+        title,
+        messages,
+        createdAt: finiteNumber(raw.createdAt, messages[0]?.timestamp || now),
+        updatedAt: finiteNumber(
+          raw.updatedAt,
+          messages.at(-1)?.timestamp || now,
+        ),
+      };
+    })
+    .filter((thread): thread is ChatThread => Boolean(thread))
+    .slice(0, MAX_CHAT_THREADS);
+}
+
 function normalizeChatMessages(value: unknown): AgentChatMessage[] {
   if (!Array.isArray(value)) {
     return [];
@@ -681,6 +832,31 @@ function normalizeChatMessages(value: unknown): AgentChatMessage[] {
       ) {
         return undefined;
       }
+      const attachments = Array.isArray(raw.attachments)
+        ? raw.attachments
+            .filter(
+              (a): a is { id: string; name: string; type: string } =>
+                Boolean(a && typeof a === "object" && typeof a.name === "string"),
+            )
+            .slice(0, 6)
+            .map((a) => ({
+              id: String(a.id || createId("att")).slice(0, 80),
+              name: String(a.name).slice(0, 140),
+              type: String(a.type || "application/octet-stream").slice(0, 80),
+            }))
+        : undefined;
+      const referencedTabs = Array.isArray(raw.referencedTabs)
+        ? raw.referencedTabs
+            .filter(
+              (t): t is { title: string; url: string } =>
+                Boolean(t && typeof t === "object" && typeof t.url === "string"),
+            )
+            .slice(0, 8)
+            .map((t) => ({
+              title: String(t.title || t.url).slice(0, 140),
+              url: String(t.url).slice(0, 500),
+            }))
+        : undefined;
       return {
         id: id.slice(0, 120),
         role,
@@ -689,6 +865,8 @@ function normalizeChatMessages(value: unknown): AgentChatMessage[] {
         timestamp: finiteNumber(raw.timestamp, Date.now()),
         runId: optionalString(raw.runId)?.slice(0, 120),
         responseTimeMs: normalizeResponseTimeMs(raw.responseTimeMs),
+        ...(attachments?.length ? { attachments } : {}),
+        ...(referencedTabs?.length ? { referencedTabs } : {}),
       };
     })
     .filter((message): message is AgentChatMessage => Boolean(message))
@@ -770,6 +948,11 @@ function normalizeRunReport(value: unknown): RunReport | undefined {
           .map(normalizeFinding)
           .filter((item): item is RunFinding => Boolean(item))
       : [],
+    extractedData: Array.isArray(raw.extractedData)
+      ? raw.extractedData
+          .map(normalizeExtractedPageData)
+          .filter((item): item is ExtractedPageData => Boolean(item))
+      : undefined,
     finalReport: optionalString(raw.finalReport),
     failureReason: optionalString(raw.failureReason),
     usage: normalizeUsage(raw.usage),
@@ -792,6 +975,9 @@ function sanitizeRunReport(report: RunReport): RunReport {
       .slice(-MAX_EVIDENCE_PER_RUN)
       .map(sanitizeEvidence),
     findings: report.findings.slice(-MAX_FINDINGS_PER_RUN).map(sanitizeFinding),
+    extractedData: report.extractedData?.length
+      ? report.extractedData.slice(-MAX_EXTRACTED_DATA_PER_RUN)
+      : undefined,
     finalReport: report.finalReport?.slice(0, MAX_FINAL_REPORT_CHARS),
     failureReason: report.failureReason?.slice(0, 4_000),
     usage: normalizeUsage(report.usage),
@@ -1056,10 +1242,60 @@ function normalizeRequirementStatus(value: unknown): RequirementStatus {
   return value === "satisfied" || value === "blocked" ? value : "pending";
 }
 
+function normalizeExtractedPageData(
+  value: unknown,
+): ExtractedPageData | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const raw = value as Partial<ExtractedPageData>;
+  const url = String(raw.url || "").trim();
+  if (!url) return undefined;
+  return {
+    url: url.slice(0, 2_000),
+    title: String(raw.title || "").slice(0, 500),
+    headings: Array.isArray(raw.headings)
+      ? raw.headings.slice(0, 100).map((h) => String(h).slice(0, 300))
+      : [],
+    links: Array.isArray(raw.links)
+      ? raw.links
+          .filter((l): l is { text: string; href: string } => Boolean(l && typeof l === "object" && typeof l.href === "string"))
+          .slice(0, 200)
+          .map((l) => ({
+            text: String(l.text || "").slice(0, 200),
+            href: String(l.href).slice(0, 1_000),
+          }))
+      : [],
+    tables: Array.isArray(raw.tables)
+      ? raw.tables
+          .filter((t): t is { caption?: string; headers: string[]; rows: string[][] } => Boolean(t && typeof t === "object"))
+          .slice(0, 20)
+          .map((t) => ({
+            caption: optionalString(t.caption)?.slice(0, 200),
+            headers: Array.isArray(t.headers)
+              ? t.headers.slice(0, 40).map((c) => String(c).slice(0, 200))
+              : [],
+            rows: Array.isArray(t.rows)
+              ? t.rows
+                  .slice(0, 200)
+                  .map((r) =>
+                    Array.isArray(r)
+                      ? r.slice(0, 40).map((c) => String(c).slice(0, 400))
+                      : [],
+                  )
+              : [],
+          }))
+      : [],
+    forms: [],
+    text: String(raw.text || "").slice(0, 8_000),
+  };
+}
+
 function normalizeOptionalProvider(value: unknown): Provider | undefined {
   return value === "openai" ||
+    value === "anthropic" ||
     value === "gemini" ||
     value === "groq" ||
+    value === "ollama" ||
+    value === "lmstudio" ||
     value === "custom"
     ? value
     : undefined;

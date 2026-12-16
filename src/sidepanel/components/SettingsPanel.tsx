@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Download, LoaderCircle, RefreshCw, Save, Trash2, Upload, Wifi } from "lucide-react";
 import {
   DEFAULT_SETTINGS,
+  hasRequiredCredentials,
+  isProviderKeyOptional,
   JEV_MODEL,
   MAX_PARALLEL_TABS,
   MAX_REQUEST_TIMEOUT_SECONDS,
@@ -65,14 +67,15 @@ export function SettingsPanel({
   useEffect(() => {
     const baseUrl = settings.apiBaseUrl.trim();
     const apiKey = settings.apiKey.trim();
+    const keyOptional = isProviderKeyOptional(settings);
     setAvailableModels([]);
     setModelsNotice(undefined);
-    if (!baseUrl || !apiKey) return;
+    if (!baseUrl || (!apiKey && !keyOptional)) return;
 
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       setLoadingModels(true);
-      fetchProviderModels(baseUrl, apiKey, controller.signal)
+      fetchProviderModels(baseUrl, apiKey, controller.signal, settings.provider)
         .then((models) => {
           setAvailableModels(models);
           if (models.length === 0) setModelsNotice("Provider returned no models; enter a model name.");
@@ -91,7 +94,7 @@ export function SettingsPanel({
       controller.abort();
       setLoadingModels(false);
     };
-  }, [settings.apiBaseUrl, settings.apiKey, modelsRefreshKey]);
+  }, [settings.apiBaseUrl, settings.apiKey, settings.provider, modelsRefreshKey]);
 
   const selectedProfile = useMemo(
     () => profiles.find((profile) => profile.id === selectedProfileId),
@@ -277,7 +280,7 @@ export function SettingsPanel({
         <div className="button-row profile-create-actions">
           <button
             className="secondary-button button-with-icon"
-            disabled={testingConnection || !settings.apiBaseUrl.trim() || !settings.apiKey.trim() || !settings.model.trim()}
+            disabled={testingConnection || !hasRequiredCredentials(settings) || !settings.model.trim()}
             onClick={() => void handleTestConnection()}
           >
             {testingConnection ? <LoaderCircle className="spin" aria-hidden="true" /> : <Wifi aria-hidden="true" />}
@@ -413,10 +416,13 @@ export function SettingsPanel({
             value={settings.provider}
             onChange={(event) => updateProvider(event.target.value as Provider)}
           >
-            <option value="openai">OpenAI-compatible</option>
-            <option value="gemini">Gemini-compatible</option>
+            <option value="openai">OpenAI</option>
+            <option value="anthropic">Anthropic (Claude)</option>
+            <option value="gemini">Google Gemini</option>
             <option value="groq">Groq</option>
-            <option value="custom">Custom</option>
+            <option value="ollama">Ollama (Local)</option>
+            <option value="lmstudio">LM Studio (Local)</option>
+            <option value="custom">Custom OpenAI-compatible</option>
           </select>
         </label>
 
@@ -440,66 +446,103 @@ export function SettingsPanel({
             onChange={(event) =>
               onChange({ ...settings, apiBaseUrl: event.target.value })
             }
-            placeholder="https://api.openai.com/v1"
+            placeholder={PROVIDER_DEFAULT_BASE_URLS[settings.provider] || "https://api.openai.com/v1"}
             spellCheck={false}
           />
         </label>
 
         <label>
           {jevSelected ? "LLM API key" : "API key"}
+          {isProviderKeyOptional(settings) ? " (optional for local)" : ""}
           <input
             value={settings.apiKey}
             onChange={(event) =>
               onChange({ ...settings, apiKey: event.target.value })
             }
-            placeholder={settings.provider === "groq" ? "gsk_..." : "sk-..."}
+            placeholder={
+              settings.provider === "anthropic"
+                ? "sk-ant-..."
+                : settings.provider === "groq"
+                  ? "gsk_..."
+                  : isProviderKeyOptional(settings)
+                    ? "Optional for localhost"
+                    : "sk-..."
+            }
             type="password"
             spellCheck={false}
           />
         </label>
 
-        <label>
-          {jevSelected ? "LLM model" : "Model"}
+        <div className="model-field-row">
+          <label className="model-field-label">
+            {jevSelected ? "LLM model" : "Model"}
+            {availableModels.length > 0 ? (
+              <select
+                value={settings.model}
+                onChange={(event) =>
+                  onChange({ ...settings, model: event.target.value })
+                }
+              >
+                {settings.model && !availableModels.includes(settings.model) ? (
+                  <option value={settings.model}>{settings.model}</option>
+                ) : null}
+                {!settings.model ? <option value="">Select a model</option> : null}
+                {availableModels.map((model) => (
+                  <option key={model} value={model}>{model}</option>
+                ))}
+              </select>
+            ) : (
+              <input
+                value={settings.model}
+                onChange={(event) =>
+                  onChange({ ...settings, model: event.target.value })
+                }
+                placeholder={PROVIDER_DEFAULT_MODELS[settings.provider] || "gpt-4o-mini"}
+                spellCheck={false}
+              />
+            )}
+          </label>
+          <button
+            type="button"
+            className="secondary-button button-with-icon model-refresh-btn"
+            disabled={loadingModels || !hasRequiredCredentials(settings)}
+            title="Fetch available models from provider"
+            onClick={() => setModelsRefreshKey((key) => key + 1)}
+          >
+            {loadingModels ? <LoaderCircle className="spin" aria-hidden="true" /> : <RefreshCw aria-hidden="true" />}
+            {loadingModels ? "Loading..." : "Fetch models"}
+          </button>
+        </div>
+        {modelsNotice ? <p className="storage-note" role="status">{modelsNotice}</p> : null}
+
+        <label title="Optional stronger model for final summaries, chat answers, completion verification, and visual inspection. Leave blank to use the primary model for all steps.">
+          Synthesis &amp; vision model (optional)
           {availableModels.length > 0 ? (
             <select
-              value={settings.model}
+              value={settings.synthesisModel || ""}
               onChange={(event) =>
-                onChange({ ...settings, model: event.target.value })
+                onChange({ ...settings, synthesisModel: event.target.value || undefined })
               }
             >
-              {settings.model && !availableModels.includes(settings.model) ? (
-                <option value={settings.model}>{settings.model}</option>
+              <option value="">Same as primary model</option>
+              {settings.synthesisModel && !availableModels.includes(settings.synthesisModel) ? (
+                <option value={settings.synthesisModel}>{settings.synthesisModel}</option>
               ) : null}
-              {!settings.model ? <option value="">Select a model</option> : null}
               {availableModels.map((model) => (
                 <option key={model} value={model}>{model}</option>
               ))}
             </select>
           ) : (
             <input
-              value={settings.model}
+              value={settings.synthesisModel || ""}
               onChange={(event) =>
-                onChange({ ...settings, model: event.target.value })
+                onChange({ ...settings, synthesisModel: event.target.value.trim() || undefined })
               }
-              placeholder={
-                settings.provider === "groq"
-                  ? "llama-3.3-70b-versatile"
-                  : "gpt-4o-mini"
-              }
+              placeholder="Same as primary (e.g. claude-sonnet-4-20250514)"
               spellCheck={false}
             />
           )}
         </label>
-        <button
-          type="button"
-          className="secondary-button button-with-icon"
-          disabled={loadingModels || !settings.apiBaseUrl.trim() || !settings.apiKey.trim()}
-          onClick={() => setModelsRefreshKey((key) => key + 1)}
-        >
-          {loadingModels ? <LoaderCircle className="spin" aria-hidden="true" /> : <RefreshCw aria-hidden="true" />}
-          {loadingModels ? "Loading models..." : "Refresh models"}
-        </button>
-        {modelsNotice ? <p className="storage-note" role="status">{modelsNotice}</p> : null}
 
         <label
           className="checkbox-setting"

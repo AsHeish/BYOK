@@ -14,6 +14,7 @@ interface PendingModelRequest {
   port: chrome.runtime.Port;
   signal: AbortSignal;
   onAbort: () => void;
+  onChunk?: (chunk: string) => void;
   resolve: (response: ModelHttpResponse) => void;
   reject: (error: Error) => void;
 }
@@ -85,6 +86,7 @@ function requestModelThroughPort(
       port,
       signal: request.signal,
       onAbort,
+      onChunk: request.onChunk,
       resolve,
       reject,
     };
@@ -98,6 +100,7 @@ function requestModelThroughPort(
         endpoint: request.endpoint,
         headers: request.headers,
         body: request.body,
+        stream: Boolean(request.onChunk),
       } satisfies BackgroundToModelTransportMessage);
     } catch (error) {
       clearPendingRequest(requestId, pending);
@@ -150,6 +153,10 @@ function handleTransportMessage(
 
   const pending = pendingRequests.get(message.requestId);
   if (!pending || pending.port !== port) {
+    return;
+  }
+  if (message.type === "MODEL_TRANSPORT_STREAM_CHUNK") {
+    pending.onChunk?.(message.chunk);
     return;
   }
   clearPendingRequest(message.requestId, pending);
