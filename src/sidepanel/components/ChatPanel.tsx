@@ -14,6 +14,7 @@ import {
   Image as ImageIcon,
   Info,
   MessageSquarePlus,
+  Paperclip,
   Pencil,
   Plus,
   Quote,
@@ -38,6 +39,7 @@ import {
   loadChatSuggestions,
   loadStagedUploadFiles,
   loadTaskDraft,
+  removeStagedUploadFile,
   resetChatSuggestions,
   saveChatSuggestions,
   saveTaskDraft,
@@ -610,8 +612,28 @@ export function ChatPanel({
           </div>
         ) : null}
 
-        {selectionContext || selectedTabs.length > 0 || pastedImages.length > 0 ? (
+        {selectionContext || selectedTabs.length > 0 || pastedImages.length > 0 || (stagedFiles && stagedFiles.length > 0) ? (
           <div className="composer-context-strip">
+            {stagedFiles?.map((file) => (
+              <span
+                key={file.id}
+                className="context-chip file-context-chip"
+                title={`${file.name} · ${formatFileSize(file.size)}`}
+              >
+                <Paperclip aria-hidden="true" />
+                <span>{file.name.slice(0, 28)}{file.name.length > 28 ? "…" : ""}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${file.name}`}
+                  onClick={() =>
+                    void removeStagedUploadFile(file.id).then(setStagedFiles)
+                  }
+                >
+                  <X aria-hidden="true" />
+                </button>
+              </span>
+            ))}
+
             {selectionContext ? (
               <span className="context-chip selection-chip" title={selectionContext.text}>
                 <Quote aria-hidden="true" />
@@ -699,12 +721,30 @@ export function ChatPanel({
           </div>
         ) : null}
 
-        <div className="chat-composer-main">
+        <div className="chat-composer-input">
+          <label className="sr-only" htmlFor="chat-message">Message</label>
+          <textarea
+            ref={inputRef}
+            id="chat-message"
+            value={draft}
+            rows={2}
+            placeholder="Ask anything, type @ for tabs, or paste a screenshot..."
+            disabled={busy}
+            onChange={(event) => updateDraft(event.target.value)}
+            onPaste={handlePaste}
+            onKeyDown={handleKeyDown}
+          />
+        </div>
+
+        {dropNotice ? <p className="composer-drop-notice" role="status">{dropNotice}</p> : null}
+
+        <div className="chat-composer-footer">
           <div className="composer-tools">
             <FileStagingPanel
               disabled={busy}
               externalFiles={stagedFiles}
               onFilesChange={setStagedFiles}
+              hideChips
             />
             {onListOpenTabs ? (
               <button
@@ -731,18 +771,12 @@ export function ChatPanel({
               </button>
             ) : null}
           </div>
-          <label className="sr-only" htmlFor="chat-message">Message</label>
-          <textarea
-            ref={inputRef}
-            id="chat-message"
-            value={draft}
-            rows={2}
-            placeholder="Ask anything, type @ for tabs, or paste a screenshot..."
-            disabled={busy}
-            onChange={(event) => updateDraft(event.target.value)}
-            onPaste={handlePaste}
-            onKeyDown={handleKeyDown}
-          />
+
+          <p className="composer-model" title={synthesisModel ? `${model} · Synthesis: ${synthesisModel}` : model}>
+            <span>{jevActive ? "LLM:" : "Model:"}</span> {model || "Not configured"}
+            {synthesisModel ? <span className="composer-model-secondary"> · {synthesisModel}</span> : null}
+          </p>
+
           <button
             type="button"
             className={`composer-action ${running ? "stop-action" : "send-action"}`}
@@ -754,13 +788,6 @@ export function ChatPanel({
             {running ? <Square aria-hidden="true" /> : <Send aria-hidden="true" />}
           </button>
         </div>
-
-        {dropNotice ? <p className="composer-drop-notice" role="status">{dropNotice}</p> : null}
-
-        <p className="composer-model">
-          <span>{jevActive ? "LLM:" : "Model:"}</span> {model || "Not configured"}
-          {synthesisModel ? <span className="composer-model-secondary"> · Synthesis: {synthesisModel}</span> : null}
-        </p>
       </div>
 
       {disabled ? <p className="inline-warning">{jevActive ? "Add an LLM API key in Settings. Jev cannot run alone." : "Add an API key in Settings."}</p> : null}

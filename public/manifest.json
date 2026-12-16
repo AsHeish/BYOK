@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "BYOK AI Browser Agent",
   "description": "A bring-your-own-key browser agent that can summarize, extract, and safely interact with webpages.",
-  "version": "0.2.40",
+  "version": "0.2.41",
   "minimum_chrome_version": "116",
   "permissions": [
     "activeTab",
@@ -15,7 +15,9 @@
     "tabs",
     "unlimitedStorage"
   ],
-  "host_permissions": ["<all_urls>"],
+  "host_permissions": [
+    "<all_urls>"
+  ],
   "action": {
     "default_title": "Open BYOK Agent side panel"
   },
@@ -37,8 +39,13 @@
   },
   "content_scripts": [
     {
-      "matches": ["http://*/*", "https://*/*"],
-      "js": ["content.js"],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle",
       "all_frames": true,
       "match_about_blank": true

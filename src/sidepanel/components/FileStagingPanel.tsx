@@ -14,12 +14,14 @@ interface FileStagingPanelProps {
   disabled?: boolean;
   externalFiles?: StagedUploadFile[];
   onFilesChange?: (files: StagedUploadFile[]) => void;
+  hideChips?: boolean;
 }
 
 export function FileStagingPanel({
   disabled = false,
   externalFiles,
   onFilesChange,
+  hideChips = false,
 }: FileStagingPanelProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [stagedFiles, setStagedFiles] = useState<StagedUploadFile[]>([]);
@@ -129,7 +131,7 @@ export function FileStagingPanel({
         ) : null}
       </button>
 
-      {displayedFiles.length > 0 ? (
+      {!hideChips && displayedFiles.length > 0 ? (
         <div className="staged-file-chips">
           {displayedFiles.map((file) => (
             <span
