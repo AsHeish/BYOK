@@ -1,5 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Download, LoaderCircle, RefreshCw, Save, Trash2, Upload, Wifi } from "lucide-react";
+import {
+  ChevronRight,
+  Download,
+  LoaderCircle,
+  RefreshCw,
+  Save,
+  SlidersHorizontal,
+  Trash2,
+  Upload,
+  UserCog,
+  Wifi,
+  Zap,
+} from "lucide-react";
 import {
   DEFAULT_SETTINGS,
   hasRequiredCredentials,
@@ -53,7 +65,6 @@ export function SettingsPanel({
   const [testingConnection, setTestingConnection] = useState(false);
   const [importingProfiles, setImportingProfiles] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
-  const [saveProfileTarget, setSaveProfileTarget] = useState<AiConfigurationProfile>();
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [modelsNotice, setModelsNotice] = useState<string | undefined>();
@@ -150,48 +161,43 @@ export function SettingsPanel({
     }
   }
 
-  async function handleApplyProfile() {
-    if (!selectedProfile) {
-      setProfileNotice("Choose a saved profile first.");
+  async function handleSelectProfile(profileId: string) {
+    setSelectedProfileId(profileId);
+    if (!profileId) {
+      setProfileNotice("Editing standalone settings.");
       return;
     }
+    const profile = profiles.find((entry) => entry.id === profileId);
+    if (!profile) return;
 
-    const nextSettings = applyConfigurationProfile(settings, selectedProfile);
+    const nextSettings = applyConfigurationProfile(settings, profile);
     onChange(nextSettings);
     await saveSettings(nextSettings);
-    setProfileNotice(`Applied "${selectedProfile.name}".`);
+    setProfileNotice(`Switched to "${profile.name}".`);
   }
 
-  async function handleUpdateProfile() {
-    if (!selectedProfile) {
-      setProfileNotice("Choose a saved profile first.");
-      return;
-    }
-
-    try {
-      const nextProfiles = await updateConfigurationProfile(selectedProfile.id, settings);
-      setProfiles(nextProfiles);
-      setProfileNotice(`Updated "${selectedProfile.name}".`);
-    } catch (error) {
-      setProfileNotice(error instanceof Error ? error.message : String(error));
-    }
-  }
-
-  async function handleSaveSettings(profileToUpdate?: AiConfigurationProfile) {
+  async function handleSaveSettings() {
     setSavingSettings(true);
     let settingsSaved = false;
     try {
       await onSave();
       settingsSaved = true;
-      if (profileToUpdate) {
-        const nextProfiles = await updateConfigurationProfile(profileToUpdate.id, settings);
+      if (selectedProfile) {
+        const nextProfiles = await updateConfigurationProfile(selectedProfile.id, settings);
         setProfiles(nextProfiles);
       }
-      setSaveProfileTarget(undefined);
-      setProfileNotice(profileToUpdate ? `Settings saved and "${profileToUpdate.name}" updated.` : "Settings saved.");
+      setProfileNotice(
+        selectedProfile
+          ? `Saved and updated "${selectedProfile.name}".`
+          : "Settings saved.",
+      );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      setProfileNotice(settingsSaved ? `Settings saved, but the profile update failed: ${message}` : message);
+      setProfileNotice(
+        settingsSaved
+          ? `Settings saved, but updating "${selectedProfile?.name}" failed: ${message}`
+          : message,
+      );
     } finally {
       setSavingSettings(false);
     }
@@ -259,26 +265,141 @@ export function SettingsPanel({
     setProfileNotice(`Deleted "${selectedProfile.name}".`);
   }
 
+  const isCustomOrLocal =
+    settings.provider === "custom" ||
+    settings.provider === "ollama" ||
+    settings.provider === "lmstudio";
+  const jevModeLabel =
+    settings.jev?.mode === "fast"
+      ? "Fast"
+      : settings.jev?.mode === "shadow"
+        ? "Shadow"
+        : "Off";
+
   return (
     <section className="panel settings-panel" aria-label="Settings">
-      <div className="profile-box">
-        <div className="section-heading compact-heading">
-          <h2>AI Profiles</h2>
-          <span>{profiles.length}</span>
+      {profiles.length > 0 ? (
+        <div className="settings-profile-strip">
+          <label className="profile-strip-label">
+            <span>Profile</span>
+            <select
+              aria-label="Saved profiles"
+              value={selectedProfileId}
+              onChange={(event) => void handleSelectProfile(event.target.value)}
+              disabled={savingSettings}
+            >
+              <option value="">Standalone (no profile)</option>
+              {profiles.map((profile) => (
+                <option key={profile.id} value={profile.id}>
+                  {profile.name} · {profile.model}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+      ) : null}
+
+      <div className="settings-card">
+        <div className="field-grid">
+          <label>
+            Provider
+            <select
+              value={settings.provider}
+              onChange={(event) => updateProvider(event.target.value as Provider)}
+            >
+              <option value="openai">OpenAI</option>
+              <option value="anthropic">Anthropic (Claude)</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="groq">Groq</option>
+              <option value="ollama">Ollama (Local)</option>
+              <option value="lmstudio">LM Studio (Local)</option>
+              <option value="custom">Custom OpenAI-compatible</option>
+            </select>
+          </label>
+
+          {isCustomOrLocal ? (
+            <label>
+              {jevSelected ? "LLM API base URL" : "API base URL"}
+              <input
+                value={settings.apiBaseUrl}
+                onChange={(event) =>
+                  onChange({ ...settings, apiBaseUrl: event.target.value })
+                }
+                placeholder={PROVIDER_DEFAULT_BASE_URLS[settings.provider] || "https://api.openai.com/v1"}
+                spellCheck={false}
+              />
+            </label>
+          ) : null}
+
+          <label>
+            {jevSelected ? "LLM API key" : "API key"}
+            {isProviderKeyOptional(settings) ? " (optional)" : ""}
+            <input
+              value={settings.apiKey}
+              onChange={(event) =>
+                onChange({ ...settings, apiKey: event.target.value })
+              }
+              placeholder={
+                settings.provider === "anthropic"
+                  ? "sk-ant-..."
+                  : settings.provider === "groq"
+                    ? "gsk_..."
+                    : isProviderKeyOptional(settings)
+                      ? "Optional for localhost"
+                      : "sk-..."
+              }
+              type="password"
+              spellCheck={false}
+            />
+          </label>
+
+          <div className="model-field-row">
+            <label className="model-field-label">
+              {jevSelected ? "LLM model" : "Model"}
+              {availableModels.length > 0 ? (
+                <select
+                  value={settings.model}
+                  onChange={(event) =>
+                    onChange({ ...settings, model: event.target.value })
+                  }
+                >
+                  {settings.model && !availableModels.includes(settings.model) ? (
+                    <option value={settings.model}>{settings.model}</option>
+                  ) : null}
+                  {!settings.model ? <option value="">Select a model</option> : null}
+                  {availableModels.map((model) => (
+                    <option key={model} value={model}>{model}</option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  value={settings.model}
+                  onChange={(event) =>
+                    onChange({ ...settings, model: event.target.value })
+                  }
+                  placeholder={PROVIDER_DEFAULT_MODELS[settings.provider] || "gpt-4o-mini"}
+                  spellCheck={false}
+                />
+              )}
+            </label>
+            <button
+              type="button"
+              className="secondary-button button-with-icon model-refresh-btn"
+              disabled={loadingModels || !hasRequiredCredentials(settings)}
+              title="Fetch available models from provider"
+              aria-label="Fetch models"
+              onClick={() => setModelsRefreshKey((key) => key + 1)}
+            >
+              {loadingModels ? <LoaderCircle className="spin" aria-hidden="true" /> : <RefreshCw aria-hidden="true" />}
+              <span>{loadingModels ? "..." : "Fetch"}</span>
+            </button>
+          </div>
+          {modelsNotice ? <p className="storage-note" role="status">{modelsNotice}</p> : null}
         </div>
 
-        <label>
-          New profile name
-          <input
-            value={profileName}
-            onChange={(event) => setProfileName(event.target.value)}
-            placeholder="Work Groq, Personal OpenAI..."
-            spellCheck={false}
-          />
-        </label>
-
-        <div className="button-row profile-create-actions">
+        <div className="settings-primary-actions">
           <button
+            type="button"
             className="secondary-button button-with-icon"
             disabled={testingConnection || !hasRequiredCredentials(settings) || !settings.model.trim()}
             onClick={() => void handleTestConnection()}
@@ -287,120 +408,15 @@ export function SettingsPanel({
             {testingConnection ? "Testing..." : "Test Connection"}
           </button>
           <button
-            className="primary-button button-with-icon"
-            disabled={!profileName.trim()}
-            onClick={() => void handleSaveProfile()}
-          >
-            <Save aria-hidden="true" />
-            Save Profile
-          </button>
-        </div>
-
-        <label>
-          Saved profiles
-          <select
-            value={selectedProfileId}
-            onChange={(event) => setSelectedProfileId(event.target.value)}
-            disabled={profiles.length === 0 || savingSettings || Boolean(saveProfileTarget)}
-          >
-            {profiles.length === 0 ? (
-              <option value="">No saved profiles</option>
-            ) : null}
-            {profiles.map((profile) => (
-              <option key={profile.id} value={profile.id}>
-                {profile.name} - {profile.provider} / {profile.model}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <div className="button-row profile-record-actions">
-          <button
-            className="primary-button button-with-icon"
-            disabled={!selectedProfile || savingSettings || Boolean(saveProfileTarget)}
-            onClick={() => void handleApplyProfile()}
-          >
-            <Check aria-hidden="true" />
-            Apply
-          </button>
-          <button
-            className="secondary-button button-with-icon"
-            disabled={!selectedProfile || savingSettings || Boolean(saveProfileTarget)}
-            onClick={() => void handleUpdateProfile()}
-          >
-            <RefreshCw aria-hidden="true" />
-            Update
-          </button>
-          <button
+            type="button"
             className="primary-button button-with-icon"
             aria-label="Save Settings"
-            title="Save settings"
-            disabled={savingSettings || Boolean(saveProfileTarget)}
-            onClick={() => selectedProfile ? setSaveProfileTarget(selectedProfile) : void handleSaveSettings()}
+            title={selectedProfile ? `Save settings and update "${selectedProfile.name}"` : "Save settings"}
+            disabled={savingSettings}
+            onClick={() => void handleSaveSettings()}
           >
             {savingSettings ? <LoaderCircle className="spin" aria-hidden="true" /> : <Save aria-hidden="true" />}
-            Save
-          </button>
-        </div>
-
-        {saveProfileTarget ? (
-          <div className="profile-save-prompt" role="group" aria-label="Save settings confirmation">
-            <p>Save settings and update "{saveProfileTarget.name}"?</p>
-            <div className="button-row profile-save-actions">
-              <button
-                className="primary-button button-with-icon"
-                disabled={savingSettings}
-                onClick={() => void handleSaveSettings(saveProfileTarget)}
-              >
-                <Save aria-hidden="true" />
-                Save &amp; Update
-              </button>
-              <button className="secondary-button" disabled={savingSettings} onClick={() => void handleSaveSettings()}>
-                Save Only
-              </button>
-              <button className="secondary-button" disabled={savingSettings} onClick={() => setSaveProfileTarget(undefined)}>
-                Cancel
-              </button>
-            </div>
-          </div>
-        ) : null}
-
-        <input
-          ref={importInputRef}
-          className="sr-only"
-          type="file"
-          accept="application/json,.json"
-          onChange={(event) => {
-            const file = event.target.files?.[0];
-            event.target.value = "";
-            void handleImportProfiles(file);
-          }}
-        />
-        <div className="button-row profile-transfer-actions">
-          <button
-            className="secondary-button button-with-icon"
-            disabled={importingProfiles}
-            onClick={() => importInputRef.current?.click()}
-          >
-            {importingProfiles ? <LoaderCircle className="spin" aria-hidden="true" /> : <Upload aria-hidden="true" />}
-            {importingProfiles ? "Importing..." : "Import"}
-          </button>
-          <button
-            className="secondary-button button-with-icon"
-            disabled={profiles.length === 0}
-            onClick={handleExportProfiles}
-          >
-            <Download aria-hidden="true" />
-            Export
-          </button>
-          <button
-            className="danger-button subtle-danger button-with-icon profile-delete-button"
-            aria-label="Delete profile"
-            title="Delete profile"
-            disabled={!selectedProfile || savingSettings || Boolean(saveProfileTarget)}
-            onClick={() => void handleDeleteProfile()}
-          >
-            <Trash2 aria-hidden="true" />
+            {savingSettings ? "Saving..." : "Save"}
           </button>
         </div>
 
@@ -409,266 +425,288 @@ export function SettingsPanel({
         ) : null}
       </div>
 
-      <div className="field-grid">
-        <label>
-          Provider
-          <select
-            value={settings.provider}
-            onChange={(event) => updateProvider(event.target.value as Provider)}
-          >
-            <option value="openai">OpenAI</option>
-            <option value="anthropic">Anthropic (Claude)</option>
-            <option value="gemini">Google Gemini</option>
-            <option value="groq">Groq</option>
-            <option value="ollama">Ollama (Local)</option>
-            <option value="lmstudio">LM Studio (Local)</option>
-            <option value="custom">Custom OpenAI-compatible</option>
-          </select>
-        </label>
-
-        {settings.provider === "openai" ? (
-          <label>
-            OpenAI endpoint
-            <select
-              value={resolveModelApi(settings)}
-              onChange={(event) => onChange({ ...settings, openAiApi: event.target.value as OpenAiApi })}
+      <details className="settings-accordion">
+        <summary>
+          <span className="accordion-title">
+            <UserCog aria-hidden="true" />
+            Profiles
+          </span>
+          <span className="accordion-meta">
+            <span className="accordion-badge">{profiles.length}</span>
+            <ChevronRight className="accordion-chevron" aria-hidden="true" />
+          </span>
+        </summary>
+        <div className="settings-accordion-body">
+          <div className="inline-control">
+            <input
+              aria-label="New profile name"
+              value={profileName}
+              onChange={(event) => setProfileName(event.target.value)}
+              placeholder="New profile name (e.g. Work Claude)"
+              spellCheck={false}
+            />
+            <button
+              type="button"
+              className="primary-button button-with-icon"
+              disabled={!profileName.trim()}
+              onClick={() => void handleSaveProfile()}
             >
-              <option value="responses">Responses (/responses)</option>
-              <option value="chat">Chat Completions (/chat/completions)</option>
-            </select>
-          </label>
-        ) : null}
+              <Save aria-hidden="true" />
+              Save Profile
+            </button>
+          </div>
 
-        <label>
-          {jevSelected ? "LLM API base URL" : "API base URL"}
           <input
-            value={settings.apiBaseUrl}
-            onChange={(event) =>
-              onChange({ ...settings, apiBaseUrl: event.target.value })
-            }
-            placeholder={PROVIDER_DEFAULT_BASE_URLS[settings.provider] || "https://api.openai.com/v1"}
-            spellCheck={false}
+            ref={importInputRef}
+            className="sr-only"
+            type="file"
+            accept="application/json,.json"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              void handleImportProfiles(file);
+            }}
           />
-        </label>
+          <div className="button-row profile-transfer-actions">
+            <button
+              type="button"
+              className="secondary-button button-with-icon"
+              disabled={importingProfiles}
+              onClick={() => importInputRef.current?.click()}
+            >
+              {importingProfiles ? <LoaderCircle className="spin" aria-hidden="true" /> : <Upload aria-hidden="true" />}
+              {importingProfiles ? "Importing..." : "Import"}
+            </button>
+            <button
+              type="button"
+              className="secondary-button button-with-icon"
+              disabled={profiles.length === 0}
+              onClick={handleExportProfiles}
+            >
+              <Download aria-hidden="true" />
+              Export
+            </button>
+            <button
+              type="button"
+              className="danger-button subtle-danger button-with-icon profile-delete-button"
+              aria-label="Delete profile"
+              title="Delete selected profile"
+              disabled={!selectedProfile || savingSettings}
+              onClick={() => void handleDeleteProfile()}
+            >
+              <Trash2 aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      </details>
 
-        <label>
-          {jevSelected ? "LLM API key" : "API key"}
-          {isProviderKeyOptional(settings) ? " (optional for local)" : ""}
-          <input
-            value={settings.apiKey}
-            onChange={(event) =>
-              onChange({ ...settings, apiKey: event.target.value })
-            }
-            placeholder={
-              settings.provider === "anthropic"
-                ? "sk-ant-..."
-                : settings.provider === "groq"
-                  ? "gsk_..."
-                  : isProviderKeyOptional(settings)
-                    ? "Optional for localhost"
-                    : "sk-..."
-            }
-            type="password"
-            spellCheck={false}
-          />
-        </label>
+      <details className="settings-accordion">
+        <summary>
+          <span className="accordion-title">
+            <SlidersHorizontal aria-hidden="true" />
+            Advanced
+          </span>
+          <span className="accordion-meta">
+            <span className="accordion-badge">{settings.maxSteps} steps</span>
+            <ChevronRight className="accordion-chevron" aria-hidden="true" />
+          </span>
+        </summary>
+        <div className="settings-accordion-body">
+          {!isCustomOrLocal ? (
+            <label>
+              {jevSelected ? "LLM API base URL" : "API base URL"}
+              <input
+                value={settings.apiBaseUrl}
+                onChange={(event) =>
+                  onChange({ ...settings, apiBaseUrl: event.target.value })
+                }
+                placeholder={PROVIDER_DEFAULT_BASE_URLS[settings.provider] || "https://api.openai.com/v1"}
+                spellCheck={false}
+              />
+            </label>
+          ) : null}
 
-        <div className="model-field-row">
-          <label className="model-field-label">
-            {jevSelected ? "LLM model" : "Model"}
+          {settings.provider === "openai" ? (
+            <label>
+              OpenAI endpoint
+              <select
+                value={resolveModelApi(settings)}
+                onChange={(event) => onChange({ ...settings, openAiApi: event.target.value as OpenAiApi })}
+              >
+                <option value="responses">Responses (/responses)</option>
+                <option value="chat">Chat Completions (/chat/completions)</option>
+              </select>
+            </label>
+          ) : null}
+
+          <label title="Optional stronger model for summaries, chat answers, completion verification, and visual inspection.">
+            Synthesis &amp; vision model
             {availableModels.length > 0 ? (
               <select
-                value={settings.model}
+                value={settings.synthesisModel || ""}
                 onChange={(event) =>
-                  onChange({ ...settings, model: event.target.value })
+                  onChange({ ...settings, synthesisModel: event.target.value || undefined })
                 }
               >
-                {settings.model && !availableModels.includes(settings.model) ? (
-                  <option value={settings.model}>{settings.model}</option>
+                <option value="">Same as primary model</option>
+                {settings.synthesisModel && !availableModels.includes(settings.synthesisModel) ? (
+                  <option value={settings.synthesisModel}>{settings.synthesisModel}</option>
                 ) : null}
-                {!settings.model ? <option value="">Select a model</option> : null}
                 {availableModels.map((model) => (
                   <option key={model} value={model}>{model}</option>
                 ))}
               </select>
             ) : (
               <input
-                value={settings.model}
+                value={settings.synthesisModel || ""}
                 onChange={(event) =>
-                  onChange({ ...settings, model: event.target.value })
+                  onChange({ ...settings, synthesisModel: event.target.value.trim() || undefined })
                 }
-                placeholder={PROVIDER_DEFAULT_MODELS[settings.provider] || "gpt-4o-mini"}
+                placeholder="Same as primary model"
                 spellCheck={false}
               />
             )}
           </label>
-          <button
-            type="button"
-            className="secondary-button button-with-icon model-refresh-btn"
-            disabled={loadingModels || !hasRequiredCredentials(settings)}
-            title="Fetch available models from provider"
-            onClick={() => setModelsRefreshKey((key) => key + 1)}
+
+          <label
+            className="checkbox-setting"
+            title="Request non-thinking generation from the provider. Some models require reasoning or ignore unsupported options."
           >
-            {loadingModels ? <LoaderCircle className="spin" aria-hidden="true" /> : <RefreshCw aria-hidden="true" />}
-            {loadingModels ? "Loading..." : "Fetch models"}
-          </button>
-        </div>
-        {modelsNotice ? <p className="storage-note" role="status">{modelsNotice}</p> : null}
-
-        <label title="Optional stronger model for final summaries, chat answers, completion verification, and visual inspection. Leave blank to use the primary model for all steps.">
-          Synthesis &amp; vision model (optional)
-          {availableModels.length > 0 ? (
-            <select
-              value={settings.synthesisModel || ""}
-              onChange={(event) =>
-                onChange({ ...settings, synthesisModel: event.target.value || undefined })
-              }
-            >
-              <option value="">Same as primary model</option>
-              {settings.synthesisModel && !availableModels.includes(settings.synthesisModel) ? (
-                <option value={settings.synthesisModel}>{settings.synthesisModel}</option>
-              ) : null}
-              {availableModels.map((model) => (
-                <option key={model} value={model}>{model}</option>
-              ))}
-            </select>
-          ) : (
             <input
-              value={settings.synthesisModel || ""}
-              onChange={(event) =>
-                onChange({ ...settings, synthesisModel: event.target.value.trim() || undefined })
-              }
-              placeholder="Same as primary (e.g. claude-sonnet-4-20250514)"
-              spellCheck={false}
+              type="checkbox"
+              checked={settings.disableThinking === true}
+              onChange={(event) => onChange({ ...settings, disableThinking: event.target.checked })}
             />
-          )}
-        </label>
+            <span>Disable model thinking</span>
+          </label>
+          {settings.disableThinking ? <p className="storage-note">Provider/model support required. Mandatory-reasoning models cannot turn thinking off.</p> : null}
 
-        <label
-          className="checkbox-setting"
-          title="Request non-thinking generation from the provider. Some models require reasoning or ignore unsupported options. Test Connection checks whether the API accepts this setting."
-        >
-          <input
-            type="checkbox"
-            checked={settings.disableThinking === true}
-            onChange={(event) => onChange({ ...settings, disableThinking: event.target.checked })}
-          />
-          <span>Disable model thinking</span>
-        </label>
-        {settings.disableThinking ? <p className="storage-note">Provider/model support required. Mandatory-reasoning models cannot turn thinking off.</p> : null}
+          <div className="settings-numeric-grid">
+            <label>
+              Max steps
+              <input
+                value={settings.maxSteps}
+                min={1}
+                step={1}
+                type="number"
+                onChange={(event) =>
+                  onChange({
+                    ...settings,
+                    maxSteps: Number(event.target.value),
+                  })
+                }
+              />
+            </label>
 
-        <label>
-          Max steps
-          <input
-            value={settings.maxSteps}
-            min={1}
-            step={1}
-            type="number"
-            onChange={(event) =>
-              onChange({
-                ...settings,
-                maxSteps: Number(event.target.value),
-              })
-            }
-          />
-        </label>
+            <label>
+              AI timeout (s)
+              <input
+                value={settings.requestTimeoutSeconds}
+                min={MIN_REQUEST_TIMEOUT_SECONDS}
+                max={MAX_REQUEST_TIMEOUT_SECONDS}
+                type="number"
+                onChange={(event) =>
+                  onChange({
+                    ...settings,
+                    requestTimeoutSeconds: Number(event.target.value),
+                  })
+                }
+              />
+            </label>
 
-        <label>
-          Observation context tokens
-          <input
-            value={settings.observationTokenLimit ?? DEFAULT_SETTINGS.observationTokenLimit}
-            min={1}
-            step={1}
-            type="number"
-            onChange={(event) => onChange({ ...settings, observationTokenLimit: Number(event.target.value) })}
-          />
-        </label>
+            <label>
+              Observation context tokens
+              <input
+                value={settings.observationTokenLimit ?? DEFAULT_SETTINGS.observationTokenLimit}
+                min={1}
+                step={1}
+                type="number"
+                onChange={(event) => onChange({ ...settings, observationTokenLimit: Number(event.target.value) })}
+              />
+            </label>
 
-        <label>
-          Max actions per response
-          <input
-            value={settings.maxActionsPerResponse ?? DEFAULT_SETTINGS.maxActionsPerResponse}
-            min={1}
-            step={1}
-            type="number"
-            onChange={(event) => onChange({ ...settings, maxActionsPerResponse: Number(event.target.value) })}
-          />
-        </label>
+            <label>
+              Max actions per response
+              <input
+                value={settings.maxActionsPerResponse ?? DEFAULT_SETTINGS.maxActionsPerResponse}
+                min={1}
+                step={1}
+                type="number"
+                onChange={(event) => onChange({ ...settings, maxActionsPerResponse: Number(event.target.value) })}
+              />
+            </label>
 
-        <label>
-          Max parallel tabs
-          <input
-            value={settings.maxParallelTabs ?? DEFAULT_SETTINGS.maxParallelTabs}
-            min={MIN_PARALLEL_TABS}
-            max={MAX_PARALLEL_TABS}
-            step={1}
-            type="number"
-            onChange={(event) => onChange({ ...settings, maxParallelTabs: Number(event.target.value) })}
-          />
-        </label>
+            <label>
+              Max parallel tabs
+              <input
+                value={settings.maxParallelTabs ?? DEFAULT_SETTINGS.maxParallelTabs}
+                min={MIN_PARALLEL_TABS}
+                max={MAX_PARALLEL_TABS}
+                step={1}
+                type="number"
+                onChange={(event) => onChange({ ...settings, maxParallelTabs: Number(event.target.value) })}
+              />
+            </label>
+          </div>
+        </div>
+      </details>
 
-        <label>
-          AI timeout seconds
-          <input
-            value={settings.requestTimeoutSeconds}
-            min={MIN_REQUEST_TIMEOUT_SECONDS}
-            max={MAX_REQUEST_TIMEOUT_SECONDS}
-            type="number"
-            onChange={(event) =>
-              onChange({
-                ...settings,
-                requestTimeoutSeconds: Number(event.target.value),
-              })
-            }
-          />
-        </label>
-
-      </div>
-
-      <fieldset className="jev-settings">
-        <legend>Jev actions (experimental)</legend>
-        <label>
-          TypeSafe API key
-          <input
-            type="password"
-            autoComplete="off"
-            spellCheck={false}
-            value={settings.jev?.apiKey || ""}
-            onChange={(event) => onChange({ ...settings, jev: withJevApiKey(settings.jev, event.target.value) })}
-          />
-        </label>
-        <div className="jev-mode-control" role="group" aria-label="Jev action mode">
-          {(["off", "shadow", "fast"] as const).map((mode) => (
+      <details className="settings-accordion">
+        <summary>
+          <span className="accordion-title">
+            <Zap aria-hidden="true" />
+            Jev Fast Mode
+          </span>
+          <span className="accordion-meta">
+            <span className={`accordion-badge ${jevSelected ? "is-active" : ""}`}>{jevModeLabel}</span>
+            <ChevronRight className="accordion-chevron" aria-hidden="true" />
+          </span>
+        </summary>
+        <fieldset className="jev-settings settings-accordion-body">
+          <legend className="sr-only">Jev actions (experimental)</legend>
+          <label>
+            TypeSafe API key
+            <input
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="ts_..."
+              value={settings.jev?.apiKey || ""}
+              onChange={(event) => onChange({ ...settings, jev: withJevApiKey(settings.jev, event.target.value) })}
+            />
+          </label>
+          <div className="jev-mode-control" role="group" aria-label="Jev action mode">
+            {(["off", "shadow", "fast"] as const).map((mode) => (
+              <button
+                type="button"
+                key={mode}
+                aria-pressed={(settings.jev?.mode || "off") === mode}
+                disabled={mode !== "off" && !settings.jev?.apiKey.trim()}
+                title={mode === "off" ? "Use only the LLM" : mode === "shadow" ? "Record Jev choices without executing them" : "Jev chooses actions; the LLM supplies missing text or handles unsupported tasks"}
+                onClick={() => onChange({ ...settings, jev: { apiKey: settings.jev?.apiKey || "", mode } })}
+              >
+                {mode === "off" ? "Off" : mode === "shadow" ? "Shadow" : "Fast"}
+              </button>
+            ))}
+          </div>
+          <div className="inline-control">
+            <input aria-label="Jev model" value={JEV_MODEL} readOnly />
             <button
               type="button"
-              key={mode}
-              aria-pressed={(settings.jev?.mode || "off") === mode}
-              disabled={mode !== "off" && !settings.jev?.apiKey.trim()}
-              title={mode === "off" ? "Use only the LLM" : mode === "shadow" ? "Record Jev choices without executing them" : "Jev chooses actions; the LLM supplies missing text or handles unsupported tasks"}
-              onClick={() => onChange({ ...settings, jev: { apiKey: settings.jev?.apiKey || "", mode } })}
+              className="secondary-button button-with-icon"
+              disabled={testingConnection || !settings.jev?.apiKey.trim()}
+              onClick={() => void handleTestConnection("jev")}
             >
-              {mode === "off" ? "Off" : mode === "shadow" ? "Shadow" : "Fast"}
+              {testingConnection ? <LoaderCircle className="spin" aria-hidden="true" /> : <Wifi aria-hidden="true" />}
+              Test Jev
             </button>
-          ))}
-        </div>
-        <label>
-          Jev model
-          <input value={JEV_MODEL} readOnly />
-        </label>
-        <button
-          type="button"
-          className="secondary-button button-with-icon"
-          disabled={testingConnection || !settings.jev?.apiKey.trim()}
-          onClick={() => void handleTestConnection("jev")}
-        >
-          {testingConnection ? <LoaderCircle className="spin" aria-hidden="true" /> : <Wifi aria-hidden="true" />}
-          Test Jev
-        </button>
-        {jevNotice ? <p className="profile-notice" role="status">{jevNotice}</p> : null}
-        <p className="storage-note">TypeSafe receives the task, page URL/title, up to 6,000 characters of page text, eligible controls and recent actions. Fast can send field context to the configured LLM for text generation and return unsupported tasks to the LLM planner. Jev settings stay the same when you switch AI profiles and are not included in profile exports.</p>
-      </fieldset>
+          </div>
+          {jevNotice ? <p className="profile-notice" role="status">{jevNotice}</p> : null}
+          <p className="storage-note">Optional TypeSafe hybrid action model. Stays independent of AI profiles and profile exports.</p>
+        </fieldset>
+      </details>
 
-      <p className="storage-note">
+      <p className="storage-note settings-footer-note">
         Stored locally in this browser profile. Use scoped, revocable keys.
       </p>
     </section>

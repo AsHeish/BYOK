@@ -122,12 +122,11 @@ describe("model thinking setting", () => {
     expect(changed).toHaveBeenLastCalledWith({ ...settings, disableThinking: false });
   });
 
-  it("persists the toggle through Save & Update for the selected profile", async () => {
+  it("persists the toggle through Save for the selected profile", async () => {
     const profile = seedProfile();
     await renderSettings();
     await act(async () => checkbox().click());
     await act(async () => button("Save").click());
-    await act(async () => button("Save & Update").click());
     expect(stored.byokAgentConfigProfiles).toEqual(expect.arrayContaining([expect.objectContaining({ id: profile.id, disableThinking: true })]));
   });
 });
@@ -161,9 +160,14 @@ describe("OpenAI endpoint setting", () => {
 });
 
 describe("settings save actions", () => {
-  it("has one Save action next to Update and saves directly without a profile", async () => {
+  function profileSelect(): HTMLSelectElement {
+    const found = container.querySelector<HTMLSelectElement>('select[aria-label="Saved profiles"]');
+    expect(found).toBeDefined();
+    return found!;
+  }
+
+  it("has a single Save action and saves directly without a profile", async () => {
     const { save } = await renderSettings();
-    expect(button("Update").nextElementSibling).toBe(button("Save"));
     expect(container.querySelectorAll('[aria-label="Save Settings"]')).toHaveLength(1);
     expect(container.querySelector(".settings-panel > button")).toBeNull();
     await act(async () => button("Save").click());
@@ -171,40 +175,29 @@ describe("settings save actions", () => {
     expect(container.textContent).toContain("Settings saved.");
   });
 
-  it("prompts before saving and updates the selected profile only after confirmation", async () => {
+  it("saves settings and updates the active profile in one click", async () => {
     const profile = seedProfile();
     const { save } = await renderSettings({ ...DEFAULT_SETTINGS, model: "edited-model" });
     await act(async () => button("Save").click());
-    expect(container.querySelector('[aria-label="Save settings confirmation"]')?.textContent).toContain('update "Work"');
-    expect(save).not.toHaveBeenCalled();
-    expect(chrome.storage.local.set).not.toHaveBeenCalled();
-    await act(async () => button("Save & Update").click());
     expect(save).toHaveBeenCalledTimes(1);
-    expect(stored.byokAgentConfigProfiles).toEqual(expect.arrayContaining([expect.objectContaining({ id: profile.id, name: "Work", model: "edited-model" })]));
-    expect(container.textContent).toContain('Settings saved and "Work" updated.');
-    expect(container.querySelector('[aria-label="Save settings confirmation"]')).toBeNull();
+    expect(stored.byokAgentConfigProfiles).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: profile.id, name: "Work", model: "edited-model" })]),
+    );
+    expect(container.textContent).toContain('Saved and updated "Work".');
   });
 
-  it("can save current settings without overwriting the stored profile", async () => {
+  it("saves standalone settings without overwriting any profile when none is selected", async () => {
     seedProfile();
     const { save } = await renderSettings({ ...DEFAULT_SETTINGS, model: "edited-model" });
     const originalProfiles = structuredClone(stored.byokAgentConfigProfiles);
-    expect(originalProfiles).toEqual(expect.arrayContaining([expect.objectContaining({ id: "work", model: "saved-model" })]));
+    await act(async () => {
+      profileSelect().value = "";
+      profileSelect().dispatchEvent(new Event("change", { bubbles: true }));
+    });
     await act(async () => button("Save").click());
-    await act(async () => button("Save Only").click());
     expect(save).toHaveBeenCalledTimes(1);
     expect(stored.byokAgentConfigProfiles).toEqual(originalProfiles);
     expect(chrome.storage.local.set).not.toHaveBeenCalled();
-  });
-
-  it("can cancel without persisting settings or updating a profile", async () => {
-    seedProfile();
-    const { save } = await renderSettings();
-    await act(async () => button("Save").click());
-    await act(async () => button("Cancel").click());
-    expect(save).not.toHaveBeenCalled();
-    expect(chrome.storage.local.set).not.toHaveBeenCalled();
-    expect(button("Save").disabled).toBe(false);
   });
 
   it("does not update the profile when saving settings fails", async () => {
@@ -212,11 +205,10 @@ describe("settings save actions", () => {
     const { save } = await renderSettings();
     save.mockRejectedValueOnce(new Error("Settings could not be saved."));
     await act(async () => button("Save").click());
-    await act(async () => button("Save & Update").click());
     expect(save).toHaveBeenCalledTimes(1);
     expect(chrome.storage.local.set).not.toHaveBeenCalled();
     expect(container.textContent).toContain("Settings could not be saved.");
-    expect(button("Save & Update").disabled).toBe(false);
+    expect(button("Save").disabled).toBe(false);
   });
 
   it("reports a profile failure separately from a successful settings save", async () => {
@@ -224,10 +216,9 @@ describe("settings save actions", () => {
     const { save } = await renderSettings();
     vi.mocked(chrome.storage.local.set).mockRejectedValueOnce(new Error("Storage unavailable."));
     await act(async () => button("Save").click());
-    await act(async () => button("Save & Update").click());
     expect(save).toHaveBeenCalledTimes(1);
-    expect(container.textContent).toContain("Settings saved, but the profile update failed: Storage unavailable.");
-    expect(button("Save & Update").disabled).toBe(false);
+    expect(container.textContent).toContain('Settings saved, but updating "Work" failed: Storage unavailable.');
+    expect(button("Save").disabled).toBe(false);
   });
 });
 
@@ -277,11 +268,15 @@ describe("Jev settings", () => {
     expect(changed.mock.lastCall?.[0].jev).toEqual({ mode: "off", apiKey: "jev-key-2" });
   });
 
-  it("keeps the current Jev settings when applying a profile", async () => {
+  it("keeps the current Jev settings when switching to a profile", async () => {
     seedProfile();
     const settings: AgentSettings = { ...DEFAULT_SETTINGS, model: "current-model", jev: { mode: "fast", apiKey: "current-jev-key" } };
     const { changed } = await renderSettings(settings);
-    await act(async () => button("Apply").click());
+    const select = container.querySelector<HTMLSelectElement>('select[aria-label="Saved profiles"]')!;
+    await act(async () => {
+      select.value = "work";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
     expect(changed.mock.lastCall?.[0]).toMatchObject({ model: "saved-model", jev: settings.jev });
     expect(stored.byokAgentSettings).toMatchObject({ model: "saved-model", jev: settings.jev });
     expect(JSON.stringify(stored.byokAgentConfigProfiles)).not.toContain("current-jev-key");
