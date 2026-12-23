@@ -80,12 +80,10 @@ export function resolveRoleSettings(
   return settings;
 }
 
-// OpenAI's explicit choice wins; otherwise an explicit URL path, then api.openai.com -> Responses.
+// An explicit URL path wins; otherwise api.openai.com -> Responses, other hosts -> Chat Completions.
 export function resolveModelApi(
-  settings: Pick<AgentSettings, "provider" | "apiBaseUrl" | "openAiApi">,
+  settings: Pick<AgentSettings, "apiBaseUrl">,
 ): OpenAiApi {
-  if (settings.provider === "openai" && settings.openAiApi)
-    return settings.openAiApi;
   let url: URL;
   try {
     url = new URL(settings.apiBaseUrl.replace(/\/+$/, ""));

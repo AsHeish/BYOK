@@ -74,7 +74,7 @@ The side-panel settings support:
 - `apiBaseUrl`: defaults to `https://api.openai.com/v1`, `https://generativelanguage.googleapis.com/v1beta/openai`, or `https://api.groq.com/openai/v1`.
 - `apiKey`: stored with `chrome.storage.local`.
 - `model`: any model name accepted by the configured compatible endpoint.
-- `openAiApi`: with the OpenAI-compatible provider, **OpenAI endpoint** selects Responses (`/responses`) or Chat Completions (`/chat/completions`). Unset, `api.openai.com` uses Responses and other hosts use Chat Completions.
+- The OpenAI-compatible API is selected automatically: `api.openai.com` uses Responses (`/responses`) and other hosts use Chat Completions (`/chat/completions`). A base URL ending in either path forces that API.
 - `maxSteps`: maximum observe/act loop iterations for the LLM planner, default `60`. Jev Fast phases have no numeric navigation limit.
 - `observationTokenLimit`: **Observation context tokens**, default `4000`. Approximate budget for the normal page observation, estimated at four characters per token, excluding instructions, findings, and separately requested documents or screenshots.
 - `maxActionsPerResponse`: **Max actions per response**, default `10`. Maximum actions accepted and executed from one model JSON response. Batches still stop on failures, stale targets, navigation, or terminal actions.

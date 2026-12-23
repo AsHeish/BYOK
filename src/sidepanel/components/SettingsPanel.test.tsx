@@ -131,34 +131,6 @@ describe("model thinking setting", () => {
   });
 });
 
-describe("OpenAI endpoint setting", () => {
-  function endpointSelect(): HTMLSelectElement | undefined {
-    return Array.from(container.querySelectorAll("select")).find((select) => select.closest("label")?.textContent?.includes("OpenAI endpoint"));
-  }
-
-  async function choose(select: HTMLSelectElement, value: string) {
-    await act(async () => { select.value = value; select.dispatchEvent(new Event("change", { bubbles: true })); });
-  }
-
-  it("defaults to Responses for api.openai.com and tests the selected endpoint", async () => {
-    const settings: AgentSettings = { ...DEFAULT_SETTINGS, apiKey: "llm-key" };
-    const { changed, testConnection } = await renderSettings(settings);
-    expect(endpointSelect()?.value).toBe("responses");
-    await choose(endpointSelect()!, "chat");
-    expect(changed).toHaveBeenLastCalledWith({ ...settings, openAiApi: "chat" });
-    expect(endpointSelect()?.value).toBe("chat");
-    await act(async () => button("Test Connection").click());
-    expect(testConnection).toHaveBeenCalledExactlyOnceWith({ ...settings, openAiApi: "chat" }, undefined);
-  });
-
-  it("shows the endpoint only for the OpenAI provider", async () => {
-    await renderSettings({ ...DEFAULT_SETTINGS, openAiApi: "chat" });
-    expect(endpointSelect()).toBeDefined();
-    await choose(providerSelect(), "groq");
-    expect(endpointSelect()).toBeUndefined();
-  });
-});
-
 describe("settings save actions", () => {
   function profileSelect(): HTMLSelectElement {
     const found = container.querySelector<HTMLSelectElement>('select[aria-label="Saved profiles"]');

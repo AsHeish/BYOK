@@ -525,33 +525,12 @@ describe("OpenAI Responses API", () => {
   );
 
   it.each([
-    [
-      "https://api.openai.com/v1",
-      "chat",
-      "https://api.openai.com/v1/chat/completions",
-      "messages",
-    ],
-    [
-      "http://localhost:8000/v1",
-      "responses",
-      "http://localhost:8000/v1/responses",
-      "input",
-    ],
-    [
-      "https://api.openai.com/v1/responses",
-      "chat",
-      "https://api.openai.com/v1/chat/completions",
-      "messages",
-    ],
-    [
-      "https://proxy.example/openai/v1/chat/completions?api-version=1",
-      "responses",
-      "https://proxy.example/openai/v1/responses?api-version=1",
-      "input",
-    ],
+    ["https://api.openai.com/v1/chat/completions", "messages"],
+    ["http://localhost:8000/v1/responses", "input"],
+    ["https://proxy.example/openai/v1/responses?api-version=1", "input"],
   ] as const)(
-    "uses the selected OpenAI endpoint for %s -> %s",
-    async (apiBaseUrl, openAiApi, endpoint, messageKey) => {
+    "follows an explicit endpoint path in %s",
+    async (apiBaseUrl, messageKey) => {
       const transport = vi
         .fn()
         .mockResolvedValue(
@@ -561,35 +540,16 @@ describe("OpenAI Responses API", () => {
         );
       setModelRequestTransport(transport);
       const result = await requestAgentStep(
-        { ...OPENAI, apiBaseUrl, openAiApi },
+        { ...OPENAI, apiBaseUrl },
         MESSAGES,
       );
-      expect(transport.mock.calls[0][0].endpoint).toBe(endpoint);
+      expect(transport.mock.calls[0][0].endpoint).toBe(apiBaseUrl);
       expect(JSON.parse(transport.mock.calls[0][0].body)).toHaveProperty(
         messageKey,
       );
       expect(result.response.actions?.[0]?.type).toBe("done");
     },
   );
-
-  it("ignores a stale OpenAI endpoint choice for other providers", async () => {
-    const transport = vi
-      .fn()
-      .mockResolvedValue(await toModelHttpResponse(okResponse()));
-    setModelRequestTransport(transport);
-    await requestAgentStep(
-      {
-        ...SETTINGS,
-        provider: "custom",
-        apiBaseUrl: "https://gateway.example/v1",
-        openAiApi: "responses",
-      },
-      MESSAGES,
-    );
-    expect(transport.mock.calls[0][0].endpoint).toBe(
-      "https://gateway.example/v1/chat/completions",
-    );
-  });
 
   it("drops unsupported sampling and token fields for reasoning models on Chat Completions gateways", async () => {
     const transport = vi
@@ -695,7 +655,7 @@ describe("model output diagnostics", () => {
         .spyOn(console, "warn")
         .mockImplementation(() => undefined);
       const result = await requestAgentStep(
-        { ...SETTINGS, openAiApi: "responses" },
+        { ...SETTINGS, apiBaseUrl: "https://api.openai.com/v1" },
         MESSAGES,
       );
       expect(() => JSON.parse(content)).toThrow();
@@ -724,7 +684,7 @@ describe("model output diagnostics", () => {
     );
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const outcome = await captureOutcome(
-      requestAgentStep({ ...SETTINGS, openAiApi: "responses" }, MESSAGES),
+      requestAgentStep({ ...SETTINGS, apiBaseUrl: "https://api.openai.com/v1" }, MESSAGES),
     );
     const error = outcome.error as ModelClientError;
     expect(outcome.value).toBeUndefined();

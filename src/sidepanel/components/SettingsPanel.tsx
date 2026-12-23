@@ -23,7 +23,6 @@ import {
   MIN_REQUEST_TIMEOUT_SECONDS,
   PROVIDER_DEFAULT_BASE_URLS,
   PROVIDER_DEFAULT_MODELS,
-  resolveModelApi,
 } from "../../shared/defaults";
 import { fetchProviderModels } from "../providerModels";
 import {
@@ -40,7 +39,6 @@ import type {
   AgentSettings,
   AiConfigurationProfile,
   JevSettings,
-  OpenAiApi,
   Provider,
 } from "../../shared/types";
 
@@ -523,19 +521,6 @@ export function SettingsPanel({
                 placeholder={PROVIDER_DEFAULT_BASE_URLS[settings.provider] || "https://api.openai.com/v1"}
                 spellCheck={false}
               />
-            </label>
-          ) : null}
-
-          {settings.provider === "openai" ? (
-            <label>
-              OpenAI endpoint
-              <select
-                value={resolveModelApi(settings)}
-                onChange={(event) => onChange({ ...settings, openAiApi: event.target.value as OpenAiApi })}
-              >
-                <option value="responses">Responses (/responses)</option>
-                <option value="chat">Chat Completions (/chat/completions)</option>
-              </select>
             </label>
           ) : null}
 

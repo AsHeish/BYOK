@@ -190,29 +190,6 @@ describe("settings persistence", () => {
 
     expect((await loadSettings()).requestTimeoutSeconds).toBe(60);
   });
-
-  it("round-trips the OpenAI endpoint choice and drops invalid values", async () => {
-    expect((await loadSettings()).openAiApi).toBeUndefined();
-    await saveSettings({ ...PROFILE_SETTINGS, openAiApi: "chat" });
-    expect((await loadSettings()).openAiApi).toBe("chat");
-    stored.byokAgentSettings = {
-      ...PROFILE_SETTINGS,
-      openAiApi: "completions",
-    };
-    expect((await loadSettings()).openAiApi).toBeUndefined();
-    const saved = await saveConfigurationProfile("Chat API", {
-      ...PROFILE_SETTINGS,
-      openAiApi: "chat",
-    });
-    const profile = saved.find((entry) => entry.name === "Chat API")!;
-    expect(profile.openAiApi).toBe("chat");
-    expect(
-      applyConfigurationProfile(
-        { ...PROFILE_SETTINGS, openAiApi: "responses" },
-        profile,
-      ).openAiApi,
-    ).toBe("chat");
-  });
 });
 
 describe("run report persistence", () => {

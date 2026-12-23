@@ -38,7 +38,6 @@ export interface AgentSettings {
   apiKey: string;
   model: string;
   synthesisModel?: string;
-  openAiApi?: OpenAiApi;
   maxSteps: number;
   observationTokenLimit?: number;
   maxActionsPerResponse?: number;
@@ -62,7 +61,6 @@ export interface AiConfigurationProfile {
   apiKey: string;
   model: string;
   synthesisModel?: string;
-  openAiApi?: OpenAiApi;
   maxSteps: number;
   observationTokenLimit?: number;
   maxActionsPerResponse?: number;

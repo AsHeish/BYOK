@@ -21,7 +21,6 @@ import type {
   ExtractedPageData,
   JevSettings,
   JevUsageSnapshot,
-  OpenAiApi,
   PromptCacheMode,
   Provider,
   RequirementStatus,
@@ -83,10 +82,6 @@ function normalizePromptCacheMode(value: unknown): PromptCacheMode {
   return DEFAULT_SETTINGS.promptCacheMode;
 }
 
-function normalizeOpenAiApi(value: unknown): OpenAiApi | undefined {
-  return value === "responses" || value === "chat" ? value : undefined;
-}
-
 function normalizeJevSettings(value: unknown): JevSettings {
   const raw =
     value && typeof value === "object" ? (value as Partial<JevSettings>) : {};
@@ -143,7 +138,6 @@ export async function loadSettings(): Promise<AgentSettings> {
     apiKey: String(raw?.apiKey || ""),
     model: String(raw?.model || DEFAULT_SETTINGS.model),
     synthesisModel: optionalString(raw?.synthesisModel),
-    openAiApi: normalizeOpenAiApi(raw?.openAiApi),
     maxSteps: normalizeStoredMaxSteps(raw?.maxSteps),
     observationTokenLimit: normalizePositiveInteger(
       raw?.observationTokenLimit,
@@ -191,7 +185,6 @@ export async function saveSettings(settings: AgentSettings): Promise<void> {
       ...settings,
       apiBaseUrl: settings.apiBaseUrl.replace(/\/+$/, ""),
       synthesisModel: optionalString(settings.synthesisModel),
-      openAiApi: normalizeOpenAiApi(settings.openAiApi),
       maxSteps: clampMaxSteps(settings.maxSteps),
       observationTokenLimit: normalizePositiveInteger(
         settings.observationTokenLimit,
@@ -595,7 +588,6 @@ export function applyConfigurationProfile(
     apiKey: profile.apiKey,
     model: profile.model,
     synthesisModel: optionalString(profile.synthesisModel),
-    openAiApi: normalizeOpenAiApi(profile.openAiApi),
     maxSteps: profile.maxSteps,
     observationTokenLimit: normalizePositiveInteger(
       profile.observationTokenLimit,
@@ -642,7 +634,6 @@ function normalizeProfiles(value: unknown): AiConfigurationProfile[] {
         apiKey: String(raw.apiKey || ""),
         model: String(raw.model || DEFAULT_SETTINGS.model),
         synthesisModel: optionalString(raw.synthesisModel),
-        openAiApi: normalizeOpenAiApi(raw.openAiApi),
         maxSteps: normalizeStoredMaxSteps(raw.maxSteps),
         observationTokenLimit: normalizePositiveInteger(
           raw.observationTokenLimit,
@@ -696,7 +687,6 @@ function createConfigurationProfile(
     apiKey: settings.apiKey,
     model: settings.model,
     synthesisModel: optionalString(settings.synthesisModel),
-    openAiApi: normalizeOpenAiApi(settings.openAiApi),
     maxSteps: clampMaxSteps(settings.maxSteps),
     observationTokenLimit: normalizePositiveInteger(
       settings.observationTokenLimit,
