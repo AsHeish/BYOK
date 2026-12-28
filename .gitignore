@@ -25,3 +25,5 @@ Thumbs.db
 *.bak
 *.db
 *?instructions.md
+.tokenguard/*
+*.zip

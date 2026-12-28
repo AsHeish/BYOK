@@ -14,13 +14,13 @@ const page = (): PageObservation => ({
   ],
 });
 
-function transport(choices: Record<string, string>, confidence = 1) {
+function transport(choices: Record<string, string>, confidence: number | Record<string, number> = 1) {
   return vi.fn(async (request: ModelHttpRequest) => {
     const questions = JSON.parse(request.body).questions as Record<string, { criteria: Record<string, string> }>;
     return { ok: true, status: 200, statusText: "OK", responseText: JSON.stringify({ answers: Object.fromEntries(
       Object.entries(questions).map(([key, question]) => {
         const choice = choices[key] || (key === "completion" ? "incomplete" : "fallback");
-        return [key, { type: "choice", choice, confidence, probabilities: Object.fromEntries(Object.keys(question.criteria).map((option) => [option, Number(option === choice)])) }];
+        return [key, { type: "choice", choice, confidence: typeof confidence === "number" ? confidence : confidence[key] ?? 1, probabilities: Object.fromEntries(Object.keys(question.criteria).map((option) => [option, Number(option === choice)])) }];
       }),
     ), usage: { input_tokens: 100, output_tokens: 20 } }) };
   });
@@ -97,6 +97,46 @@ describe("Jev observed action policy", () => {
 
   it("does not execute low-confidence decisions", async () => {
     expect((await requestJevAction(args(), transport({ operation: "click", click_target: "button" }, 0.6))).kind).toBe("fallback");
+  });
+
+  it("follows an ordinary link at a lower confidence than a button", async () => {
+    const at = (target: string, confidence: number) =>
+      requestJevAction(args(), transport({ operation: "click", click_target: target }, confidence));
+    expect((await at("link", 0.85)).kind).toBe("action");
+    expect((await at("link", 0.75)).kind).toBe("fallback");
+    expect((await at("button", 0.85)).kind).toBe("fallback");
+  });
+
+  it.each([
+    ["a script link", { href: "https://example.test/search?q=docs#" }],
+    ["a link styled as a button", { role: "button" }],
+    ["a sign-out link", { label: "Log out", href: "https://example.test/logout" }],
+  ])("keeps the strict confidence for %s", async (_name, change) => {
+    const observation = page();
+    Object.assign(observation.elements[2], change);
+    const result = await requestJevAction({ ...args(), observation }, transport({ operation: "click", click_target: "link" }, 0.9));
+    expect(result.kind).toBe("fallback");
+  });
+
+  it("offers waiting after an action, so a slow result is not clicked again", () => {
+    const operations = (afterAction: boolean) =>
+      Object.keys(buildJevActionSpace(page(), args().goal, true, afterAction).questions.operation.criteria);
+    expect(operations(false)).not.toContain("wait");
+    expect(operations(true)).toContain("wait");
+  });
+
+  it("asks the text helper directly when the task has no quoted value", async () => {
+    const request = transport({ operation: "fill", fill_target: "search" });
+    const result = await requestJevAction({ ...args(), goal: "Search for a mouse", allowTextHelper: true }, request);
+    expect(result.kind).toBe("text");
+    expect(JSON.parse(request.mock.calls[0][0].body).questions).not.toHaveProperty("fill_value");
+  });
+
+  it("keeps many dropdown options within the question size limit", () => {
+    const observation = page();
+    Object.assign(observation.elements[3], { context: "c".repeat(300), label: "l".repeat(400), options: Array.from({ length: 30 }, (_, index) => `${index}`.repeat(200)) });
+    const { criteria } = buildJevActionSpace(observation, args().goal, false).questions.select_target;
+    expect(Math.max(...Object.values(criteria).map((text) => text.length))).toBeLessThanOrEqual(324);
   });
 
   it("requires document identity before calling Jev", async () => {

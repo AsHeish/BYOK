@@ -44,6 +44,69 @@ describe("configurable observation collection", () => {
   });
 });
 
+describe("question context", () => {
+  beforeEach(() => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(10, 10, 100, 30),
+    );
+    vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([
+      { width: 100, height: 30 },
+    ] as unknown as DOMRectList);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    document.body.innerHTML = "";
+  });
+
+  function field(name: string) {
+    return observePage().elements.find((element) => element.name === name);
+  }
+
+  it("links each field to the nearest question before it", () => {
+    document.body.innerHTML = `
+      <section><p>Problem Statement 1</p><p>Capital of France?</p><input name="first" /></section>
+      <section><p><b>Problem</b>
+        Statement&nbsp;2</p><p>Capital of Spain?</p><input name="second" /></section>`;
+
+    expect(field("first")).toMatchObject({
+      questionNumber: "1",
+      context: "Problem Statement 1Capital of France? Field: first",
+    });
+    expect(field("second")).toMatchObject({
+      questionNumber: "2",
+      context: "Problem Statement 2Capital of Spain? Field: second",
+    });
+  });
+
+  it("finds a question that only appears inside a shadow root", () => {
+    const host = document.createElement("section");
+    document.body.append(host);
+    host.attachShadow({ mode: "open" }).innerHTML =
+      '<p>Problem Statement 7</p><input name="shadow-field" />';
+
+    expect(field("shadow-field")?.questionNumber).toBe("7");
+  });
+
+  it("notices a question added after an earlier observation", () => {
+    document.body.innerHTML = '<p>Loading</p><input name="answer" />';
+    expect(field("answer")?.questionNumber).toBeUndefined();
+
+    document.querySelector("p")!.textContent = "Problem Statement 3";
+    expect(field("answer")?.questionNumber).toBe("3");
+  });
+
+  it("skips the search when nothing on the page mentions a question", () => {
+    const createRange = vi.spyOn(document, "createRange");
+    document.body.innerHTML =
+      '<p>Problem Statement</p><label>Name <input name="plain" /></label>';
+
+    expect(field("plain")).toBeDefined();
+    expect(field("plain")?.context).toBeUndefined();
+    expect(createRange).not.toHaveBeenCalled();
+  });
+});
+
 describe("sensitive control detection", () => {
   it.each([
     '<input type="password" />',
@@ -485,5 +548,30 @@ describe("guarded content execution", () => {
     expect((await executeAction(guarded)).ok).toBe(true);
     expect(visible).toBe(true);
     expect(click).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("describing only what fits the prompt", () => {
+  afterEach(() => {
+    observePage(4000);
+    vi.restoreAllMocks();
+    document.body.innerHTML = "";
+  });
+
+  it("caps described elements, keeps choices and leaves the rest addressable", () => {
+    document.body.innerHTML = `${Array.from({ length: 900 }, (_, index) => `<button>Action ${index}</button>`).join("")}<input type="checkbox" aria-label="Last choice">`;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      x: 10, y: 10, top: 10, left: 10, right: 110, bottom: 40, width: 100, height: 30, toJSON() {},
+    });
+    const page = observePage(4000);
+    expect(page.interactiveElementCount).toBe(901);
+    expect(page.elements).toHaveLength(534);
+    expect(page.elements.some((element) => element.label === "Last choice")).toBe(true);
+    const described = new Set(page.elements.map((element) => element.id));
+    const last = document.querySelectorAll("button")[899];
+    const all = Array.from({ length: 20000 }, (_, index) => `el-${index + 1}`);
+    const lastId = all.find((id) => domMap.getMappedElement(id) === last);
+    expect(lastId).toBeDefined();
+    expect(described.has(lastId!)).toBe(false);
   });
 });

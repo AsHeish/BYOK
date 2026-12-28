@@ -113,7 +113,7 @@ describe("Jev decision client", () => {
 
   it.each([401, 429, 529])("does not retry HTTP %s on the fast path", async (status) => {
     const transport = vi.fn().mockResolvedValue({ ...response(), ok: false, status });
-    await expect(requestJevDecision(args(), transport)).rejects.toMatchObject({ status });
+    await expect(requestJevDecision(args(), transport)).rejects.toMatchObject({ status, transient: status !== 401 });
     expect(transport).toHaveBeenCalledTimes(1);
   });
 
@@ -123,7 +123,7 @@ describe("Jev decision client", () => {
       request.signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
     }));
     const pending = requestJevDecision(args(), transport);
-    const rejection = expect(pending).rejects.toThrow("timed out");
+    const rejection = expect(pending).rejects.toMatchObject({ message: "Jev decision timed out.", transient: true });
     expect(transport).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(JEV_TIMEOUT_MS);
     await rejection;

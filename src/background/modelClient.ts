@@ -20,6 +20,13 @@ import {
   normalizePositiveInteger,
   resolveModelApi,
 } from "../shared/defaults";
+import {
+  getBackoffMs,
+  getRetryDelayMs,
+  isNetworkError,
+  MAX_TRANSIENT_RETRIES,
+} from "./modelRetry";
+import { readRetryHeaders } from "../shared/modelTransport";
 
 const MAX_TIMEOUT_ATTEMPTS = 4;
 const MAX_PROVIDER_COMPATIBILITY_RETRIES = 2;
@@ -190,7 +197,11 @@ export class ModelRequestCancelledError extends ModelClientError {
 }
 
 export interface ModelRequestNotice {
-  kind: "timeout-retry" | "prompt-cache-retry" | "response-format-retry";
+  kind:
+    | "timeout-retry"
+    | "transient-retry"
+    | "prompt-cache-retry"
+    | "response-format-retry";
   attempt: number;
   maxAttempts: number;
   message: string;
@@ -209,6 +220,8 @@ export interface ModelHttpResponse {
   status: number;
   statusText: string;
   responseText: string;
+  retryAfter?: string;
+  shouldRetry?: string;
 }
 
 export type ModelRequestTransport = (
@@ -234,6 +247,7 @@ export async function requestAgentStep(
   const requestStartedAt = Date.now();
   let attempts = 0;
   let timeoutAttempts = 0;
+  let transientRetries = 0;
 
   let includeResponseFormat = true;
   let promptCacheStrategy = getPromptCacheStrategy(settings);
@@ -241,7 +255,7 @@ export async function requestAgentStep(
 
   for (
     let attempt = 0;
-    attempt < MAX_TOTAL_MODEL_REQUEST_ATTEMPTS;
+    attempt < MAX_TOTAL_MODEL_REQUEST_ATTEMPTS + MAX_TRANSIENT_RETRIES;
     attempt += 1
   ) {
     if (signal?.aborted) {
@@ -318,6 +332,17 @@ export async function requestAgentStep(
         );
       }
 
+      if (isNetworkError(error) && transientRetries < MAX_TRANSIENT_RETRIES) {
+        await waitToRetry(
+          "The model provider could not be reached",
+          getBackoffMs(transientRetries),
+          (transientRetries += 1),
+          onNotice,
+          signal,
+        );
+        continue;
+      }
+
       throw error;
     } finally {
       clearTimeout(timeoutId);
@@ -355,6 +380,18 @@ export async function requestAgentStep(
         message:
           "The provider rejected JSON response format. Retrying this step without it.",
       });
+      continue;
+    }
+
+    const retryDelayMs = getRetryDelayMs(result, transientRetries);
+    if (retryDelayMs !== undefined && transientRetries < MAX_TRANSIENT_RETRIES) {
+      await waitToRetry(
+        `The model provider returned HTTP ${result.status}`,
+        retryDelayMs,
+        (transientRetries += 1),
+        onNotice,
+        signal,
+      );
       continue;
     }
 
@@ -620,6 +657,99 @@ export async function requestStreamingText(
   messages: ChatMessage[],
   onDelta: (delta: string) => void,
   signal?: AbortSignal,
+  onNotice?: (notice: ModelRequestNotice) => void,
+): Promise<{ text: string; usage: ModelUsageEvent }> {
+  for (let retries = 0; ; retries += 1) {
+    let received = false;
+    try {
+      return await streamTextOnce(
+        settings,
+        messages,
+        (delta) => {
+          received = true;
+          onDelta(delta);
+        },
+        signal,
+      );
+    } catch (error) {
+      // Text already shown cannot be taken back, so only an empty answer is retried.
+      if (received || retries >= MAX_TRANSIENT_RETRIES) throw error;
+      const response = error instanceof StreamHttpError ? error.response : undefined;
+      const delayMs = response
+        ? getRetryDelayMs(response, retries)
+        : isNetworkError(error)
+          ? getBackoffMs(retries)
+          : undefined;
+      if (delayMs === undefined) throw error;
+      await waitToRetry(
+        response
+          ? `The model provider returned HTTP ${response.status}`
+          : "The model provider could not be reached",
+        delayMs,
+        retries + 1,
+        onNotice,
+        signal,
+      );
+    }
+  }
+}
+
+class StreamHttpError extends ModelClientError {
+  constructor(
+    readonly response: ModelHttpResponse,
+    usage: ModelUsageEvent,
+  ) {
+    super(
+      formatHttpError(response.status, response.responseText),
+      response.status,
+      usage,
+    );
+    this.name = "ModelClientError";
+  }
+}
+
+async function waitToRetry(
+  reason: string,
+  delayMs: number,
+  retry: number,
+  onNotice?: (notice: ModelRequestNotice) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const maxAttempts = MAX_TRANSIENT_RETRIES + 1;
+  const seconds = Math.max(1, Math.round(delayMs / 1000));
+  onNotice?.({
+    kind: "transient-retry",
+    attempt: retry,
+    maxAttempts,
+    message: `${reason} on attempt ${retry} of ${maxAttempts}. Retrying in ${seconds}s.`,
+  });
+  // No request is open during the wait, and Chrome ends an idle service worker
+  // after 30 seconds. Calling an extension API resets that timer.
+  const keepAlive = setInterval(() => {
+    void globalThis.chrome?.runtime?.getPlatformInfo?.();
+  }, 20_000);
+  let stop = () => {};
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, delayMs);
+      stop = () => {
+        clearTimeout(timer);
+        reject(new ModelRequestCancelledError());
+      };
+      if (signal?.aborted) stop();
+      else signal?.addEventListener("abort", stop, { once: true });
+    });
+  } finally {
+    clearInterval(keepAlive);
+    signal?.removeEventListener("abort", stop);
+  }
+}
+
+async function streamTextOnce(
+  settings: AgentSettings,
+  messages: ChatMessage[],
+  onDelta: (delta: string) => void,
+  signal?: AbortSignal,
 ): Promise<{ text: string; usage: ModelUsageEvent }> {
   if (signal?.aborted) {
     throw new ModelRequestCancelledError();
@@ -738,11 +868,7 @@ export async function requestStreamingText(
     }
     if (!result.ok) {
       const usage = buildUsageEvent(settings, streamedUsage, startedAt, 1, result.status, false);
-      throw new ModelClientError(
-        formatHttpError(result.status, result.responseText),
-        result.status,
-        usage,
-      );
+      throw new StreamHttpError(result, usage);
     }
 
     // Fallback if provider returned non-SSE JSON despite stream:true
@@ -973,6 +1099,7 @@ async function sendModelRequest(args: {
     status: response.status,
     statusText: response.statusText,
     responseText: await response.text(),
+    ...readRetryHeaders(response),
   };
 }
 
@@ -1185,8 +1312,22 @@ function logAiRequestPayload(args: {
     ),
   );
   console.info(payload);
-  console.info("Request body JSON:", JSON.stringify(args.body, null, 2));
+  console.info(
+    "Request body JSON:",
+    JSON.stringify(args.body, redactImageBytes, 2),
+  );
   console.groupEnd();
+}
+
+// Images are data URLs in OpenAI request bodies and base64 sources in Anthropic ones.
+function redactImageBytes(_key: string, value: unknown): unknown {
+  if (typeof value === "string" && /^data:[^,]*;base64,/i.test(value)) {
+    return "[image redacted]";
+  }
+  if (isRecord(value) && value.type === "base64") {
+    return { ...value, data: "[image redacted]" };
+  }
+  return value;
 }
 
 function logAiResponsePayload(
@@ -1833,6 +1974,9 @@ function normalizeAgentAction(value: unknown): AgentAction[] {
     getString(value.target_id);
   const action: AgentAction = {
     type,
+    suggestions: type === "ask_user"
+      ? getStringArray(value.suggestions)?.filter(item => item.trim() && item.length <= 100).slice(0, 3)
+      : undefined,
     elementId,
     elementIds:
       getStringArray(value.elementIds) || getStringArray(value.element_ids),

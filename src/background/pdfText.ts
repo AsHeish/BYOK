@@ -1,5 +1,9 @@
+import { ModelRequestCancelledError } from "./modelClient";
+import { readPdfThroughSidePanel } from "./modelTransport";
+
 const MAX_PDF_PAGES = 20;
 const MAX_PDF_TEXT_CHARS = 30000;
+const PDF_READ_TIMEOUT_MS = 60_000;
 
 export interface PdfTextExtraction {
   text: string;
@@ -9,51 +13,32 @@ export interface PdfTextExtraction {
   warning?: string;
 }
 
-export async function extractPdfText(bytes: Uint8Array): Promise<PdfTextExtraction> {
+export async function extractPdfText(bytes: Uint8Array, signal: AbortSignal): Promise<PdfTextExtraction> {
   try {
-    return await extractPdfTextWithPdfJs(bytes);
+    return await extractPdfTextWithPdfJs(bytes, signal);
   } catch (error) {
+    if (signal.aborted) {
+      throw new ModelRequestCancelledError();
+    }
     console.warn("[BYOK Agent] PDF.js extraction failed; using fallback extractor.", error);
     return extractPdfTextFallback(bytes, error);
   }
 }
 
-async function extractPdfTextWithPdfJs(bytes: Uint8Array): Promise<PdfTextExtraction> {
-  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
-  const data = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-  const loadingTask = pdfjs.getDocument({
-    data,
-    disableWorker: true,
-    disableFontFace: true,
-    isEvalSupported: false
-  } as unknown as Parameters<typeof pdfjs.getDocument>[0]);
-
-  const pdf = await loadingTask.promise;
-  const pageCount = pdf.numPages;
-  const extractedPages = Math.min(pageCount, MAX_PDF_PAGES);
-  const pageTexts: string[] = [];
-
-  for (let pageNumber = 1; pageNumber <= extractedPages; pageNumber += 1) {
-    const page = await pdf.getPage(pageNumber);
-    const textContent = await page.getTextContent();
-    const pageText = textContent.items
-      .map(getPdfTextItemString)
-      .filter(Boolean)
-      .join(" ");
-    if (pageText.trim()) {
-      pageTexts.push(`Page ${pageNumber}: ${normalizeWhitespace(pageText)}`);
-    }
-
-    if (pageTexts.join("\n").length >= MAX_PDF_TEXT_CHARS) {
-      break;
-    }
-  }
-
-  const text = truncateText(pageTexts.join("\n"), MAX_PDF_TEXT_CHARS);
+// PDF.js loads modules on demand, which service workers do not allow, so the side panel runs it.
+async function extractPdfTextWithPdfJs(bytes: Uint8Array, signal: AbortSignal): Promise<PdfTextExtraction> {
+  const { pageCount, pages } = await readPdfThroughSidePanel(
+    bytes,
+    { maxPages: MAX_PDF_PAGES, maxChars: MAX_PDF_TEXT_CHARS },
+    AbortSignal.any([signal, AbortSignal.timeout(PDF_READ_TIMEOUT_MS)])
+  );
+  const pageTexts = pages
+    .map((page, index) => (page ? `Page ${index + 1}: ${page}` : ""))
+    .filter(Boolean);
   return {
-    text,
+    text: truncateText(pageTexts.join("\n"), MAX_PDF_TEXT_CHARS),
     pageCount,
-    extractedPages,
+    extractedPages: pages.length,
     engine: "pdfjs"
   };
 }
@@ -73,13 +58,6 @@ function extractPdfTextFallback(bytes: Uint8Array, error: unknown): PdfTextExtra
     engine: "fallback",
     warning: error instanceof Error ? error.message : String(error)
   };
-}
-
-function getPdfTextItemString(item: unknown): string {
-  if (item && typeof item === "object" && "str" in item) {
-    return String((item as { str?: unknown }).str || "");
-  }
-  return "";
 }
 
 function decodePdfLiteralString(value: string): string {

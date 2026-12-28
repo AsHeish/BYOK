@@ -1,9 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentAction } from "../shared/types";
 import {
   advanceDomStability,
+  NAVIGATION_SETTLEMENT_OPTIONS,
   needsAutomaticDomSettlement,
   waitForDomSettlement,
+  type DomSettlementSample,
 } from "./wait";
 
 describe("DOM stability", () => {
@@ -91,6 +93,106 @@ describe("DOM stability", () => {
 
     expect(result).toEqual({ settled: false, cancelled: true, sampleCount: 0 });
     expect(samples).toBe(0);
+  });
+});
+
+describe("evidence-based settlement", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  // Replays the samples and then repeats the last one.
+  function settle(
+    samples: Array<Partial<DomSettlementSample>>,
+    options?: Parameters<typeof waitForDomSettlement>[3],
+  ) {
+    let index = 0;
+    return waitForDomSettlement(
+      async () => ({
+        signature: "page",
+        readyState: "complete",
+        ...samples[Math.min(index++, samples.length - 1)],
+      }),
+      async () => undefined,
+      () => false,
+      options,
+    );
+  }
+
+  it("waits a full second when nothing shows that the page is ready", async () => {
+    expect(await settle([{}])).toEqual({
+      settled: true,
+      cancelled: false,
+      sampleCount: 10,
+    });
+  });
+
+  it("needs 500ms without changes when nothing shows that the page is ready", async () => {
+    const changes = Array.from({ length: 8 }, (_, index) => ({
+      signature: `state-${index}`,
+    }));
+    expect((await settle([...changes, {}])).sampleCount).toBe(14);
+  });
+
+  it.each([
+    ["responded", 4],
+    ["new-view", 6],
+  ] as const)(
+    "ends early after %s evidence and %i quiet samples",
+    async (evidence, sampleCount) => {
+      expect(await settle([{ evidence }])).toEqual({
+        settled: true,
+        cancelled: false,
+        sampleCount,
+      });
+    },
+  );
+
+  it.each<[string, Partial<DomSettlementSample>, number]>([
+    ["the page changes", { signature: "changed" }, 8],
+    ["a request finishes", { completedRequests: 1 }, 8],
+    ["a loading sign appears", { evidence: undefined }, 8],
+    ["the document starts loading", { readyState: "loading" }, 8],
+  ])("starts over when %s", async (_name, interruption, sampleCount) => {
+    const ready = {
+      evidence: "responded",
+      completedRequests: 0,
+    } satisfies Partial<DomSettlementSample>;
+    const result = await settle([
+      ready,
+      ready,
+      ready,
+      { ...ready, ...interruption },
+      ready,
+    ]);
+    expect(result).toEqual({ settled: true, cancelled: false, sampleCount });
+  });
+
+  it("limits the wait after a navigation to 1.5 seconds", async () => {
+    let sample = 0;
+    const result = await waitForDomSettlement(
+      async () => ({ signature: `state-${sample += 1}`, readyState: "complete" }),
+      async () => undefined,
+      () => false,
+      NAVIGATION_SETTLEMENT_OPTIONS,
+    );
+    expect(result).toEqual({ settled: false, cancelled: false, sampleCount: 15 });
+  });
+
+  it("keeps its schedule when each page check is slow", async () => {
+    let now = 0;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    await waitForDomSettlement(
+      async () => {
+        now += 40;
+        return { signature: "page", readyState: "complete" };
+      },
+      async (milliseconds) => {
+        now += milliseconds;
+      },
+      () => false,
+    );
+    expect(now).toBe(1_040);
   });
 });
 

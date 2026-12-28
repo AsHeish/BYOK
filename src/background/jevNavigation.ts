@@ -5,7 +5,7 @@ import { ModelRequestCancelledError, type ModelRequestTransport } from "./modelC
 const MIN_CONFIDENCE = 0.95;
 const MAX_CANDIDATES = 40;
 const PUBLIC_CONTENT_PATH = /^\/(?:docs?|documentation|wiki|articles?|blog|guides?|help|learn|reference|tutorials?)\//i;
-const SENSITIVE_ROUTE = /(?:^|[^a-z])(?:logout|delete|remove|unsubscribe|signout|sign-out|signin|sign-in|auth|login|checkout|purchase|payment|billing|settings|account|admin|token|secret|password|download|export|submit|send|save|edit|update|create|confirm|approve|reject|transfer|pay|buy|order|cart|subscribe|register|reset|revoke|enable|disable|execute)(?:[^a-z]|$)/i;
+export const SENSITIVE_ROUTE = /(?:^|[^a-z])(?:logout|delete|remove|unsubscribe|signout|sign-out|signin|sign-in|auth|login|checkout|purchase|payment|billing|settings|account|admin|token|secret|password|download|export|submit|send|save|edit|update|create|confirm|approve|reject|transfer|pay|buy|order|cart|subscribe|register|reset|revoke|enable|disable|execute)(?:[^a-z]|$)/i;
 
 interface NavigationCandidate {
   id: string;

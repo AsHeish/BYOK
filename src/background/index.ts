@@ -24,6 +24,7 @@ import {
   type ChatMessage,
   type ModelRequestNotice,
 } from "./modelClient";
+import { createLoopGuard } from "./loopGuard";
 import {
   registerModelTransportBroker,
   requestModelThroughSidePanel,
@@ -46,10 +47,13 @@ import {
   getCompletionLedgerIssues as inspectCompletionLedger,
   updateRequirements as updateRunRequirements,
 } from "./runLedger";
+import { describeStep } from "../shared/stepText";
 import {
   advanceDomStability,
+  NAVIGATION_SETTLEMENT_OPTIONS,
   needsAutomaticDomSettlement,
   waitForDomSettlement,
+  type DomSettlementSample,
 } from "./wait";
 import { getTabIdsForGrouping } from "./tabGrouping";
 import {
@@ -102,6 +106,7 @@ import type {
   BackgroundToSidePanelMessage,
   ChatSendOptions,
   ChatThread,
+  ContentWaitCheckRequest,
   ContentWaitCheckResult,
   ContentActionResult,
   DomElementInfo,
@@ -118,6 +123,7 @@ import type {
   RunRequirement,
   RunRequirementItem,
   RunStatus,
+  SettlingAfter,
   SidePanelToBackgroundMessage,
   StagedUploadFile,
 } from "../shared/types";
@@ -137,6 +143,7 @@ interface RunningSession {
   pendingScreenshot?: PromptScreenshotInfo;
   visionDisabled?: boolean;
   consecutiveFailedSteps: number;
+  refusedQuestions?: number;
   autoScreenshots: number;
   nextTabNumber: number;
   stopped: boolean;
@@ -160,7 +167,15 @@ interface AgentTabState {
   lastObservedAt?: number;
 }
 
+// A model that keeps asking in autonomous mode is stuck, so its question ends the run.
+const MAX_REFUSED_QUESTIONS = 2;
+// Jev has no step limit. These bounds hand a loop on a page that never stops changing to the LLM.
+const MAX_JEV_WAITS = 20;
+const MAX_JEV_SAME_ACTION = 15;
+
 let runningSession: RunningSession | undefined;
+let pendingTabAdoptions: Promise<unknown> = Promise.resolve();
+let interrupted: Pick<RunningSession, "taskId" | "activeTabId" | "instruction" | "run"> | undefined;
 let directChatTaskId: string | undefined;
 let activeTaskAbortController: AbortController | undefined;
 let pendingChatContinuation:
@@ -207,9 +222,12 @@ const DEFAULT_WAIT_TIMEOUT_MS = 8_000;
 const MAX_WAIT_TIMEOUT_MS = 15_000;
 const WAIT_POLL_INTERVAL_MS = 200;
 const DOM_STABLE_SAMPLE_COUNT = 3;
+const POST_WAIT_DELAY_MS = 450;
 const STUCK_STEPS_BEFORE_SCREENSHOT = 2;
 const MAX_AUTO_SCREENSHOTS_PER_RUN = 3;
 const MAX_COMPLETION_CHECK_ATTEMPTS = 2;
+const REPEATED_ACTIONS_NOTE =
+  "You have now asked for these actions three times or more while the page looked the same. They are not working. Choose a different control or approach, or use ask_user. Repeating them will end the task.";
 const STUCK_SCREENSHOT_NOTE = `The last ${STUCK_STEPS_BEFORE_SCREENSHOT} steps failed, so a screenshot of what is on screen is attached. Use it to find what blocks progress, such as an overlay, dialog, clipped panel, or wrong section, before choosing the next action.`;
 const AGENT_TAB_GROUP_TITLE = "AI Agent";
 const AGENT_TAB_GROUP_COLOR: chrome.tabGroups.ColorEnum = "blue";
@@ -339,7 +357,8 @@ chrome.commands.onCommand.addListener((command) => {
 });
 
 chrome.runtime.onMessage.addListener(
-  (message: SidePanelToBackgroundMessage, _sender, sendResponse) => {
+  (message: SidePanelToBackgroundMessage | { type: "FORM_REVIEW" }, _sender, sendResponse) => {
+    if (message.type === "FORM_REVIEW") return false;
     void handleRuntimeMessage(message)
       .then(sendResponse)
       .catch((error: unknown) => {
@@ -350,7 +369,10 @@ chrome.runtime.onMessage.addListener(
 );
 
 chrome.tabs.onCreated.addListener((tab) => {
-  void adoptTabOpenedByAgent(tab);
+  const adoption = adoptTabOpenedByAgent(tab).catch((error: unknown) => {
+    console.warn("[BYOK Agent] Could not adopt a new tab.", error);
+  });
+  pendingTabAdoptions = Promise.all([pendingTabAdoptions, adoption]);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -640,7 +662,9 @@ async function startTask(
   settings: AgentSettings,
   options?: ChatSendOptions,
 ): Promise<void> {
-  const submittedTask = task.trim();
+  const checkpoint = options?.retryRunId && interrupted?.taskId === options.retryRunId
+    ? interrupted : undefined;
+  const submittedTask = checkpoint?.run.task || task.trim();
   if (!submittedTask) {
     appendLog("warning", "Enter a task first.");
     return;
@@ -655,16 +679,16 @@ async function startTask(
   activeTaskAbortController = taskAbortController;
   const priorChatMessages = chatMessages.slice();
   const continuation = source === "chat" ? pendingChatContinuation : undefined;
-  const allowChatMode = source === "chat" && !continuation;
+  const allowChatMode = source === "chat" && !continuation && !checkpoint;
   const selectionBlock = options?.selection?.text?.trim()
     ? `\n\n[User-selected text from ${options.selection.title || options.selection.url}]:\n"""\n${options.selection.text.trim().slice(0, 6_000)}\n"""`
     : "";
   const enrichedTask = `${submittedTask}${selectionBlock}`;
-  const agentInstruction = continuation
+  const agentInstruction = checkpoint?.instruction || (continuation
     ? buildContinuationInstruction(continuation, enrichedTask)
     : source === "chat"
       ? buildContextualChatInstruction(priorChatMessages, enrichedTask)
-      : enrichedTask;
+      : enrichedTask);
   if (source === "chat") {
     pendingChatContinuation = undefined;
   }
@@ -712,9 +736,13 @@ async function startTask(
       historyDisabledRunIds.add(taskId);
     }
 
-    const tab = await getActiveTab();
+    const tab = checkpoint ? await getTabSafely(checkpoint.activeTabId) : await getActiveTab();
     if (!tab?.id || !isSupportedTabUrl(tab.url)) {
-      if (source === "chat" && !continuation) {
+      if (checkpoint) {
+        reportTaskError(taskId, "Reopen the task page and run the original request again.");
+        return;
+      }
+      if (allowChatMode) {
         await answerDirectChat(
           enrichedTask,
           priorChatMessages,
@@ -766,11 +794,28 @@ async function startTask(
     appendLog("info", `Task started on ${new URL(tab.url).hostname} as tab-1.`);
 
     let previousResult: string | undefined;
+    if (checkpoint) {
+      const previous = checkpoint.run;
+      runningSession.run.requirements = structuredClone(previous.requirements);
+      runningSession.run.evidence = previous.evidence.slice();
+      runningSession.run.findings = previous.findings.slice();
+      runningSession.run.extractedData = previous.extractedData?.slice();
+      previousResult = [
+        "Resuming an unfinished task. Check the current page before acting. Do not repeat completed actions.",
+        ...previous.evidence.slice(-8).map(entry => entry.summary),
+        previous.failureReason,
+      ].join("\n");
+      interrupted = undefined;
+    }
     let jevProgress = false;
-    let resumeJev = false;
+    const jevFast = settings.jev?.mode === "fast" && Boolean(settings.jev.apiKey.trim());
+    // A resumed task starts with the LLM, which checks the page before Jev may continue.
+    let resumeJev = jevFast && Boolean(checkpoint);
     let unsuccessfulJevReturns = 0;
-    const jevHistory: JevHistoryEntry[] = [];
-    if (settings.jev?.mode === "fast" && settings.jev.apiKey.trim()) {
+    const jevHistory: JevHistoryEntry[] = checkpoint
+      ? [{ action: "Earlier unfinished run", url: checkpoint.run.startUrl, result: (previousResult || "").slice(0, 1_200) }]
+      : [];
+    if (!checkpoint && jevFast) {
       const outcome = await runJevActionTask(
         runningSession,
         settings,
@@ -780,9 +825,10 @@ async function startTask(
       previousResult = outcome.fallback;
       jevProgress = outcome.madeProgress;
       resumeJev = outcome.resumeAllowed !== false;
-      appendLog("info", "Jev returned control to the configured LLM planner.");
+      logJevHandover(outcome.fallback);
     }
     const completedInputActions = new Set<string>();
+    const checkForLoop = createLoopGuard();
     for (let step = 1; step <= settings.maxSteps; step += 1) {
       if (isStopped(taskId)) {
         break;
@@ -884,6 +930,7 @@ async function startTask(
         userImages: stepUserImages,
         downloads: recentDownloads,
         allowChatMode: allowChatMode && step === 1 && !jevProgress,
+        autonomous: settings.autonomous,
       };
 
       const stepSettings =
@@ -1026,6 +1073,15 @@ async function startTask(
         appendChatMessage("assistant", safety.reason, "question", taskId);
         break;
       }
+      const loopVerdict = checkForLoop(
+        observation,
+        plannedActions,
+        session.activeTabAlias,
+      );
+      if (loopVerdict === "stop") {
+        stopRepeatingRun(session);
+        break;
+      }
       const loopResult = await handlePlannedActions(
         modelResponse,
         plannedActions,
@@ -1052,31 +1108,22 @@ async function startTask(
         break;
       }
 
-      if (needsAutomaticDomSettlement(plannedActions)) {
-        const settlement = await waitForDomSettlement(
-          async () => {
-            const check = await checkWaitConditionSafely(session.activeTabId, {
-              condition: "dom_stable",
-            });
-            return check
-              ? { signature: check.signature, readyState: check.readyState }
-              : undefined;
-          },
-          sleep,
-          () => isStopped(taskId),
-        );
-        if (!settlement.settled && !settlement.cancelled) {
-          appendLog(
-            "warning",
-            "The page kept changing during the automatic interaction wait. Continuing with a fresh observation; use wait_for when the task has a specific completion signal.",
-          );
-        }
-      } else {
-        await sleep(getPostBatchDelay(plannedActions));
-      }
+      await settleAfterActions(session, plannedActions, taskId);
 
       if (await attachScreenshotWhenStuck(session, !loopResult.ok)) {
         previousResult = `${previousResult}\n${STUCK_SCREENSHOT_NOTE}`;
+      }
+      if (loopVerdict === "warn") {
+        appendLog("warning", "The same actions keep leaving the page unchanged.");
+        previousResult = `${previousResult}\n${REPEATED_ACTIONS_NOTE}`;
+        if (
+          !session.visionDisabled &&
+          !session.pendingScreenshot &&
+          session.autoScreenshots < MAX_AUTO_SCREENSHOTS_PER_RUN
+        ) {
+          session.autoScreenshots += 1;
+          await captureScreenshotForSession(session).catch(() => undefined);
+        }
       }
 
       if (
@@ -1118,10 +1165,7 @@ async function startTask(
             : unsuccessfulJevReturns + 1;
           resumeJev =
             outcome.resumeAllowed !== false && unsuccessfulJevReturns < 2;
-          appendLog(
-            "info",
-            "Jev returned control to the configured LLM planner.",
-          );
+          logJevHandover(outcome.fallback);
           if (!resumeJev) {
             appendLog(
               "info",
@@ -1142,6 +1186,8 @@ async function startTask(
       const message =
         "The task reached the configured maximum number of steps before it could finish.";
       finishRun(runningSession, "step_limit", message);
+      const { activeTabId, instruction, run } = runningSession;
+      interrupted = { taskId, activeTabId, instruction, run };
       appendChatMessage("assistant", message, "error", taskId);
       appendLog("info", "Task loop finished.");
     }
@@ -1158,6 +1204,8 @@ async function startTask(
       runningSession.run.status === "running"
     ) {
       finishRun(runningSession, "failed", message);
+      const { activeTabId, instruction, run } = runningSession;
+      interrupted = { taskId, activeTabId, instruction, run };
     }
     reportTaskError(taskId, message, formatModelErrorDetails(error));
   } finally {
@@ -1175,6 +1223,40 @@ async function startTask(
   }
 }
 
+function stopRepeatingRun(session: RunningSession): void {
+  const message =
+    "I stopped because the same actions kept leaving the page unchanged. Check the page, then tell me what to try instead.";
+  const { activeTabId, instruction, run, taskId } = session;
+  const autonomous = session.settings.autonomous;
+  finishRun(session, autonomous ? "partial" : "blocked", message, message);
+  if (!autonomous) pendingChatContinuation = { instruction, question: message };
+  interrupted = { taskId, activeTabId, instruction, run };
+  appendChatMessage(
+    "assistant",
+    message,
+    autonomous ? "answer" : "question",
+    taskId,
+  );
+  appendLog("warning", message);
+}
+
+function logJevHandover(reason: string): void {
+  appendLog("info", `Jev returned control to the configured LLM planner: ${reason.split("\n")[0]}`);
+}
+
+// Slow servers leave the old page in place after a click. Without this, Jev would judge that page again.
+async function waitForStartedNavigation(taskId: string, tabId: number): Promise<boolean> {
+  const startedAt = Date.now();
+  let loading = false;
+  while (!isStopped(taskId) && Date.now() - startedAt < TAB_SETTLE_TIMEOUT_MS) {
+    const tab = await getTabSafely(tabId);
+    if (tab?.status !== "loading" && !tab?.pendingUrl) break;
+    loading = true;
+    await sleep(50);
+  }
+  return loading;
+}
+
 async function runJevActionTask(
   session: RunningSession,
   settings: AgentSettings,
@@ -1185,12 +1267,14 @@ async function runJevActionTask(
   madeProgress: boolean;
   resumeAllowed?: boolean;
 }> {
-  const tabId = session.activeTabId;
+  let tabId = session.activeTabId;
   const initialHistoryLength = history.length;
   const repetitions = new Map<string, number>();
   let nextObservation = initialObservation;
   let staleRetries = 0;
   let waitingSteps = 0;
+  let totalWaits = 0;
+  const actionCounts = new Map<string, number>();
   let pendingText: { key: string; text: string } | undefined;
   const stop = (message: string) => {
     applyRequirementUpdates(
@@ -1215,11 +1299,28 @@ async function runJevActionTask(
     if (isStopped(session.taskId)) {
       throw new ModelRequestCancelledError();
     }
-    assertOwnedTabId(session, tabId);
+    // The active tab changes when it is closed. The fresh page then differs from the one Jev judged,
+    // so every caller decides again instead of acting.
     if (session.activeTabId !== tabId) {
-      throw new Error("The Jev starting tab is no longer active for this run.");
+      tabId = session.activeTabId;
+      await waitForStartedNavigation(session.taskId, tabId);
     }
+    assertOwnedTabId(session, tabId);
     return observePage(tabId);
+  };
+  // Returns the first changed page, the unchanged page after all samples, or nothing once stopped.
+  const waitForChange = async (observation: PageObservation, samples: number, intervalMs: number) => {
+    let fresh = observation;
+    for (
+      let sample = 0;
+      sample < samples && semanticPageKey(fresh) === semanticPageKey(observation);
+      sample += 1
+    ) {
+      await sleep(intervalMs);
+      if (isStopped(session.taskId)) return undefined;
+      fresh = await readOwnedPage();
+    }
+    return fresh;
   };
   const decide = async (observation: PageObservation) => {
     pendingModelRequestCount += 1;
@@ -1259,9 +1360,7 @@ async function runJevActionTask(
     await refreshTrackedTabs(session);
     if (isStopped(session.taskId))
       return { madeProgress: history.length > initialHistoryLength };
-    assertOwnedTabId(session, tabId);
-    if (session.activeTabId !== tabId)
-      return defer("The active owned tab changed.");
+    if (session.activeTabId !== tabId) nextObservation = undefined;
     const observation = nextObservation || (await readOwnedPage());
     nextObservation = undefined;
     updateTrackedTabFromObservation(session, tabId, observation);
@@ -1281,7 +1380,7 @@ async function runJevActionTask(
       }
       return defer(
         error instanceof Error ? error.message : "Jev request failed.",
-        false,
+        error instanceof JevDecisionError && error.transient,
       );
     }
     if (isStopped(session.taskId))
@@ -1321,12 +1420,10 @@ async function runJevActionTask(
       return { madeProgress: history.length > initialHistoryLength };
     }
     if (result.kind === "wait") {
-      if (++waitingSteps > 10)
+      if (++waitingSteps > 5 || ++totalWaits > MAX_JEV_WAITS)
         return defer("The page did not become ready after repeated waits.");
-      await sleep(200);
-      if (isStopped(session.taskId))
-        return { madeProgress: history.length > initialHistoryLength };
-      const fresh = await readOwnedPage();
+      const fresh = await waitForChange(observation, 10, 100);
+      if (!fresh) return { madeProgress: history.length > initialHistoryLength };
       if (semanticPageKey(fresh) !== semanticPageKey(observation))
         waitingSteps = 0;
       nextObservation = fresh;
@@ -1337,26 +1434,26 @@ async function runJevActionTask(
     const repeatKey = progressKey(observation, action);
     const attempts = (repetitions.get(repeatKey) || 0) + 1;
     repetitions.set(repeatKey, attempts);
-    if (attempts > 2) {
-      let fresh = observation;
-      for (
-        let sample = 0;
-        sample < 4 && semanticPageKey(fresh) === semanticPageKey(observation);
-        sample += 1
-      ) {
-        await sleep(200);
-        if (isStopped(session.taskId))
-          return { madeProgress: history.length > initialHistoryLength };
-        fresh = await readOwnedPage();
-      }
+    // Repeating an action on an unchanged page can submit twice, so its effect gets time to show first.
+    if (attempts > 1) {
+      const fresh = await waitForChange(observation, 8, 100);
+      if (!fresh) return { madeProgress: history.length > initialHistoryLength };
       if (semanticPageKey(fresh) !== semanticPageKey(observation)) {
         nextObservation = fresh;
         continue;
       }
-      return defer(
-        `No progress after repeated ${action.type} actions. Inspect the page before retrying.`,
-      );
+      if (attempts > 2)
+        return defer(
+          `No progress after repeated ${action.type} actions. Inspect the page before retrying.`,
+        );
     }
+    const actionKey = JSON.stringify([observation.url, action.type, action.elementId, action.direction]);
+    const actionCount = (actionCounts.get(actionKey) || 0) + 1;
+    actionCounts.set(actionKey, actionCount);
+    if (actionCount > MAX_JEV_SAME_ACTION)
+      return defer(
+        `The same ${action.type} action ran ${MAX_JEV_SAME_ACTION} times on this page. Check whether it still helps.`,
+      );
     if (result.kind === "text") {
       const context = jevFieldContext(
         session.instruction,
@@ -1414,11 +1511,26 @@ async function runJevActionTask(
     if (isStopped(session.taskId))
       return { madeProgress: history.length > initialHistoryLength };
     assertOwnedTabId(session, tabId);
+    appendStepLog(
+      session,
+      action,
+      observation.elements.find((element) => element.id === action.elementId),
+    );
+    const knownTabs = new Set(session.tabs.map((tab) => tab.tabId));
     const executed = await executeAction(tabId, action);
     if (isStopped(session.taskId))
       return { madeProgress: history.length > initialHistoryLength };
-    if (!executed.ok || executed.recoverable) {
-      if (executed.notExecuted && ++staleRetries <= 2) {
+    // The page can unload before it answers. A new document or URL shows that the click worked.
+    const leftPage =
+      !executed.notExecuted &&
+      executed.observation !== undefined &&
+      (executed.observation.documentId !== observation.documentId ||
+        executed.observation.url !== observation.url);
+    if ((!executed.ok || executed.recoverable) && !leftPage) {
+      if (executed.notExecuted && executed.recoverable) {
+        if (++staleRetries > 2)
+          return defer(`Jev could not run the action, and nothing was changed: ${executed.message}`);
+        repetitions.set(repeatKey, attempts - 1);
         nextObservation = executed.observation;
         continue;
       }
@@ -1444,6 +1556,25 @@ async function runJevActionTask(
     );
     queueRunReportSave(session.run);
     nextObservation = executed.observation;
+    if (action.type !== "click") continue;
+    await pendingTabAdoptions;
+    if (isStopped(session.taskId))
+      return { madeProgress: history.length > initialHistoryLength };
+    const openedTab = session.tabs.find((tab) => !knownTabs.has(tab.tabId));
+    if (openedTab) {
+      await waitForStartedNavigation(session.taskId, openedTab.tabId);
+      const opened = await observePageSafely(openedTab.tabId);
+      if (isStopped(session.taskId))
+        return { madeProgress: history.length > initialHistoryLength };
+      if (!opened)
+        return defer(`The click opened ${openedTab.alias}, which Jev cannot read.`);
+      setActiveTrackedTab(session, openedTab);
+      tabId = openedTab.tabId;
+      nextObservation = opened;
+      appendLog("info", `Jev continues in ${openedTab.alias}, which the click opened.`);
+    } else if (await waitForStartedNavigation(session.taskId, tabId)) {
+      nextObservation = undefined;
+    }
   }
   return { madeProgress: history.length > initialHistoryLength };
 }
@@ -1668,7 +1799,16 @@ async function handlePlannedActions(
     const target = (lastObservation || observation).elements.find(
       (element) => element.id === action.elementId,
     );
-    const result = await handleSingleAction(taskId, modelResponse, action);
+    const isLastInteraction = !needsAutomaticDomSettlement(
+      actions.slice(index + 1),
+    );
+    appendStepLog(session, action, target);
+    const result = await handleSingleAction(
+      taskId,
+      modelResponse,
+      action,
+      isLastInteraction,
+    );
     messages.push(formatActionResult(index, actions.length, result.message));
     if (result.lastObservation) {
       lastObservation = result.lastObservation;
@@ -1721,7 +1861,9 @@ async function handlePlannedActions(
       break;
     }
 
-    await sleep(getInterActionDelay(action));
+    if (index < actions.length - 1) {
+      await sleep(getInterActionDelay(action));
+    }
   }
 
   return {
@@ -1737,6 +1879,7 @@ async function handleSingleAction(
   taskId: string,
   modelResponse: AgentModelResponse,
   action: AgentAction,
+  trackResponse: boolean,
 ): Promise<ActionLoopResult> {
   const session = runningSession;
   if (!session || session.taskId !== taskId) {
@@ -1820,12 +1963,23 @@ async function handleSingleAction(
       action.text ||
       modelResponse.thought_summary ||
       "The agent needs input from you.";
+    const refused = session.refusedQuestions || 0;
+    if (session.settings.autonomous && refused < MAX_REFUSED_QUESTIONS) {
+      session.refusedQuestions = refused + 1;
+      return {
+        ok: false,
+        recoverable: true,
+        message: `Autonomous mode: the question was not shown to the user (${message}). Decide with the information you have and continue. If only the user can supply it, mark that requirement blocked with a reason and return done with outcome=partial.`,
+        shouldStop: false,
+        completedActions: [],
+      };
+    }
     finishRun(session, "blocked", message, message);
     pendingChatContinuation = {
       instruction: session.instruction,
       question: message,
     };
-    appendChatMessage("assistant", message, "question", session.taskId);
+    appendChatMessage("assistant", message, "question", session.taskId, { suggestions: action.suggestions });
     return {
       ok: true,
       message: "The agent is waiting for a response in Chat.",
@@ -1834,6 +1988,7 @@ async function handleSingleAction(
     };
   }
 
+  session.refusedQuestions = 0;
   assertOwnedTabId(session, session.activeTabId);
 
   if (action.type === "list_downloads") {
@@ -1941,7 +2096,11 @@ async function handleSingleAction(
     };
   }
 
-  const result = await executeAction(session.activeTabId, action);
+  const result = await executeAction(
+    session.activeTabId,
+    action,
+    trackResponse,
+  );
   if (action.type === "extract" && result.ok && result.data) {
     const extracted = result.data as ExtractedPageData;
     session.run.extractedData = [
@@ -2198,6 +2357,65 @@ async function waitForCondition(
   };
 }
 
+// Waits until the page is ready for the next observation after a batch of actions.
+async function settleAfterActions(
+  session: RunningSession,
+  actions: AgentAction[],
+  taskId: string,
+): Promise<void> {
+  const isInteraction = needsAutomaticDomSettlement(actions);
+  if (!isInteraction && !actions.some(isNavigationLikeAction)) {
+    // Reading leaves the page unchanged. When wait_for matches, the rest of the page
+    // may still be rendering.
+    if (actions.some((action) => action.type === "wait_for")) {
+      await sleep(POST_WAIT_DELAY_MS);
+    }
+    return;
+  }
+
+  const settlement = await waitForDomSettlement(
+    () =>
+      readSettlementSample(
+        session.activeTabId,
+        isInteraction ? "interaction" : "navigation",
+      ),
+    sleep,
+    () => isStopped(taskId),
+    isInteraction ? {} : NAVIGATION_SETTLEMENT_OPTIONS,
+  );
+  if (isInteraction && !settlement.settled && !settlement.cancelled) {
+    appendLog(
+      "warning",
+      "The page kept changing during the automatic interaction wait. Continuing with a fresh observation; use wait_for when the task has a specific completion signal.",
+    );
+  }
+}
+
+async function readSettlementSample(
+  tabId: number,
+  settlingAfter: SettlingAfter,
+): Promise<DomSettlementSample | undefined> {
+  const check = await checkWaitConditionSafely(tabId, {
+    condition: "dom_stable",
+    settlingAfter,
+  });
+  if (!check) {
+    return undefined;
+  }
+
+  let evidence = check.settlement?.evidence;
+  // The old page can look finished while the browser is already loading the next one.
+  if (evidence && (await getTabSafely(tabId))?.status === "loading") {
+    evidence = undefined;
+  }
+  return {
+    signature: check.signature,
+    readyState: check.readyState,
+    evidence,
+    completedRequests: check.settlement?.completedRequests,
+  };
+}
+
 async function checkWaitConditionSafely(
   tabId: number,
   request: Parameters<typeof sendWaitCheck>[1],
@@ -2216,12 +2434,7 @@ async function checkWaitConditionSafely(
 
 function sendWaitCheck(
   tabId: number,
-  request: {
-    condition: NonNullable<AgentAction["waitCondition"]>;
-    text?: string;
-    elementId?: string;
-    baselineUrl?: string;
-  },
+  request: ContentWaitCheckRequest,
 ): Promise<ContentWaitCheckResult> {
   return sendTabMessage<ContentWaitCheckResult>(tabId, {
     type: "CONTENT_CHECK_WAIT",
@@ -2814,13 +3027,19 @@ async function goForwardInTrackedTab(
 async function executeAction(
   tabId: number,
   action: AgentAction,
+  trackResponse = false,
 ): Promise<ContentActionResult> {
   const tabBeforeNavigation =
     action.type === "navigate" ? await getTabSafely(tabId) : undefined;
   try {
     const result = await sendTabMessage<ContentActionResult>(tabId, {
       type: "CONTENT_EXECUTE",
+      highlight: runningSession?.settings.highlightActions !== false,
+      askBeforeSending:
+        !runningSession?.settings.autonomous &&
+        runningSession?.settings.askBeforeSending !== false,
       action,
+      trackResponse,
     });
     if (result.ok && action.type === "navigate") {
       await waitForTabToSettle(tabId, tabBeforeNavigation?.url);
@@ -2924,7 +3143,7 @@ async function summarizePdf(
     };
   }
 
-  const extraction = await extractPdfText(source.bytes);
+  const extraction = await extractPdfText(source.bytes, session.abortSignal);
   if (!extraction.text.trim()) {
     return {
       ok: false,
@@ -3164,12 +3383,15 @@ async function summarizeTextWithModel(args: {
 }
 
 function reportModelNotice(notice: ModelRequestNotice): void {
-  appendLog(
-    notice.kind === "timeout-retry" ? "warning" : "info",
-    notice.message,
-  );
-  if (notice.kind === "timeout-retry") {
+  const failed =
+    notice.kind === "timeout-retry" || notice.kind === "transient-retry";
+  appendLog(failed ? "warning" : "info", notice.message);
+  if (failed) {
     setModelRetryStatus({
+      title:
+        notice.kind === "transient-retry"
+          ? "Model request failed. Retrying..."
+          : undefined,
       message: notice.message,
       attempt: notice.attempt,
       maxAttempts: notice.maxAttempts,
@@ -3598,6 +3820,7 @@ function recordActionEvidence(
     {
       id: createId("evidence"),
       kind: "action",
+      step: describeStep(action, target),
       summary: `${formatAction(action)}${detail ? ` [${detail}]` : ""}: ${message}`,
       tabAlias: session.activeTabAlias,
       url: trackedTab?.url,
@@ -3705,17 +3928,34 @@ function stopCurrentTask(
   emitStatus();
 }
 
+// Logs what the agent is about to do, for the step list in the chat.
+function appendStepLog(
+  session: RunningSession,
+  action: AgentAction,
+  target: DomElementInfo | undefined,
+): void {
+  const step = describeStep(action, target);
+  if (!step) return;
+  const location = session.settings.highlightActions !== false && target?.fingerprint
+    ? { tabId: session.activeTabId, elementId: target.id, fingerprint: target.fingerprint }
+    : undefined;
+  appendLog("info", step, undefined, { runId: session.taskId, target: location });
+}
+
 function appendLog(
   level: AgentLogEntry["level"],
   message: string,
   details?: string,
+  step?: Pick<AgentLogEntry, "runId" | "target">,
 ): void {
-  if (isHiddenActionLog(message)) {
+  if (!step && isHiddenActionLog(message)) {
     return;
   }
 
   const entry: AgentLogEntry = {
     id: createId("log"),
+    ...(step?.runId ? { runId: step.runId } : {}),
+    ...(step?.target ? { target: step.target } : {}),
     level,
     message,
     ...(details ? { details } : {}),
@@ -3795,6 +4035,7 @@ function appendChatMessage(
   kind: AgentChatMessage["kind"],
   runId?: string,
   extra?: {
+    suggestions?: string[];
     attachments?: Array<{ id: string; name: string; type: string }>;
     referencedTabs?: Array<{ title: string; url: string }>;
     streaming?: boolean;
@@ -3812,6 +4053,7 @@ function appendChatMessage(
       role === "assistant" && !extra?.streaming
         ? getChatResponseTimeMs(chatMessages, runId, timestamp)
         : undefined,
+    ...(extra?.suggestions?.length ? { suggestions: extra.suggestions } : {}),
     ...(extra?.streaming ? { streaming: true } : {}),
     ...(extra?.attachments?.length ? { attachments: extra.attachments } : {}),
     ...(extra?.referencedTabs?.length
@@ -3920,6 +4162,7 @@ async function answerDirectChat(
         } satisfies BackgroundToSidePanelMessage);
       },
       signal,
+      reportModelNotice,
     );
     recordUsageEvent(result.usage, synthesisSettings);
     if (directChatTaskId !== taskId) {
@@ -3969,6 +4212,7 @@ async function answerDirectChat(
     }
   } finally {
     pendingModelRequestCount = Math.max(0, pendingModelRequestCount - 1);
+    setModelRetryStatus(undefined);
     emitModelStatus();
     if (directChatTaskId === taskId) {
       directChatTaskId = undefined;
@@ -4088,6 +4332,7 @@ async function executeRunParallel(
         {
           id: createId("evidence"),
           kind: "action",
+          step: describeStep(workerAction, target),
           summary: `${formatAction(workerAction)}${detail ? ` [${detail}]` : ""}: ${message}`,
           tabAlias,
           url,
@@ -4805,10 +5050,6 @@ function hasCompletedControlValue(
   return Boolean(
     element.value && !/\bunchecked\)?$/i.test(element.value.trim()),
   );
-}
-
-function getPostBatchDelay(actions: AgentAction[]): number {
-  return actions.some(isNavigationLikeAction) ? 1500 : 450;
 }
 
 function getInterActionDelay(action: AgentAction): number {

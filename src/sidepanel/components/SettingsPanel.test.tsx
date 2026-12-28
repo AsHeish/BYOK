@@ -172,6 +172,23 @@ describe("settings save actions", () => {
     expect(chrome.storage.local.set).not.toHaveBeenCalled();
   });
 
+  it("updates the profile that is in use, not the first one", async () => {
+    const profile = seedProfile();
+    const inUse = { ...profile, id: "home", name: "Home", apiKey: "home-key", model: "home-model" };
+    stored.byokAgentConfigProfiles = [profile, inUse];
+    await renderSettings({ ...DEFAULT_SETTINGS, apiKey: "home-key", model: "newer-model" });
+    await act(async () => button("Save").click());
+    const saved = stored.byokAgentConfigProfiles as Array<{ id: string; model: string }>;
+    expect(saved.find(({ id }) => id === "work")!.model).toBe("saved-model");
+    expect(saved.find(({ id }) => id === "home")!.model).toBe("newer-model");
+  });
+
+  it("selects no profile when none matches the current connection", async () => {
+    seedProfile();
+    await renderSettings({ ...DEFAULT_SETTINGS, apiKey: "another-key" });
+    expect(container.querySelector<HTMLSelectElement>('select[aria-label="Saved profiles"]')!.value).toBe("");
+  });
+
   it("does not update the profile when saving settings fails", async () => {
     seedProfile();
     const { save } = await renderSettings();
@@ -273,6 +290,20 @@ describe("Jev settings", () => {
     expect(changed).toHaveBeenLastCalledWith({ ...settings, jev: { mode: "fast", apiKey: "jev-key" } });
     await act(async () => button("Off").click());
     expect(changed).toHaveBeenLastCalledWith(settings);
+  });
+
+  it("turns form approval off while the agent works autonomously", async () => {
+    const { changed } = await renderSettings();
+    const checkbox = (text: string) => Array.from(container.querySelectorAll("label"))
+      .find((label) => label.textContent?.trim() === text)!.querySelector("input")!;
+    expect(checkbox("Work autonomously").checked).toBe(false);
+    expect(checkbox("Ask me before sending forms").checked).toBe(true);
+    await act(async () => checkbox("Work autonomously").click());
+    expect(changed).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, autonomous: true });
+    expect(checkbox("Ask me before sending forms").checked).toBe(false);
+    expect(checkbox("Ask me before sending forms").disabled).toBe(true);
+    await act(async () => checkbox("Work autonomously").click());
+    expect(checkbox("Ask me before sending forms").checked).toBe(true);
   });
 
   it("tests Jev independently of the main model", async () => {

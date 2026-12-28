@@ -7,7 +7,7 @@ export const MIN_PARALLEL_TABS = 1;
 export const MAX_PARALLEL_TABS = 5;
 export const DEFAULT_WORKER_MAX_STEPS = 12;
 export const MAX_WORKER_MAX_STEPS = 25;
-export const JEV_MODEL = "jev-1.13.0";
+export const JEV_MODEL = "jev-1.16.0";
 
 export const DEFAULT_SETTINGS: AgentSettings = {
   provider: "openai",

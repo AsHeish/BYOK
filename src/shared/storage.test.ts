@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_SETTINGS } from "./defaults";
 import type { AgentChatMessage, AgentSettings, RunReport } from "./types";
 import {
   applyConfigurationProfile,
@@ -65,6 +66,12 @@ afterEach(() => {
 });
 
 describe("settings persistence", () => {
+  it("keeps autonomous mode off until it is chosen", async () => {
+    expect((await loadSettings()).autonomous).toBe(false);
+    await saveSettings({ ...DEFAULT_SETTINGS, autonomous: true });
+    expect((await loadSettings()).autonomous).toBe(true);
+  });
+
   it("defaults context and action limits for old settings and profiles", async () => {
     expect(await loadSettings()).toMatchObject({
       observationTokenLimit: 4000,

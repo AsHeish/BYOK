@@ -12,6 +12,8 @@ import {
   Wifi,
   Zap,
 } from "lucide-react";
+import { ChatSuggestions } from "./ChatPanel";
+import { ConfirmButton } from "./ConfirmButton";
 import {
   DEFAULT_SETTINGS,
   hasRequiredCredentials,
@@ -42,7 +44,21 @@ import type {
   Provider,
 } from "../../shared/types";
 
+const API_KEY_PAGES: Partial<Record<Provider, { name: string; url: string }>> = {
+  openai: { name: "OpenAI", url: "https://platform.openai.com/api-keys" },
+  anthropic: { name: "Anthropic", url: "https://console.anthropic.com/settings/keys" },
+  gemini: { name: "Google AI Studio", url: "https://aistudio.google.com/apikey" },
+  groq: { name: "Groq", url: "https://console.groq.com/keys" },
+};
+
+const SPEED_PRESETS = [
+  { label: "Careful", maxSteps: 80, maxActionsPerResponse: 3, observationTokenLimit: 8000, disableThinking: false },
+  { label: "Balanced", maxSteps: 60, maxActionsPerResponse: 10, observationTokenLimit: 4000, disableThinking: false },
+  { label: "Quick", maxSteps: 40, maxActionsPerResponse: 10, observationTokenLimit: 2500, disableThinking: true },
+];
+
 interface SettingsPanelProps {
+  setup?: boolean;
   settings: AgentSettings;
   onChange: (settings: AgentSettings) => void;
   onSave: () => Promise<void>;
@@ -50,6 +66,7 @@ interface SettingsPanelProps {
 }
 
 export function SettingsPanel({
+  setup = false,
   settings,
   onChange,
   onSave,
@@ -61,6 +78,7 @@ export function SettingsPanel({
   const [profileNotice, setProfileNotice] = useState<string | undefined>();
   const [jevNotice, setJevNotice] = useState<string | undefined>();
   const [testingConnection, setTestingConnection] = useState(false);
+  const [connectionFailed, setConnectionFailed] = useState(false);
   const [importingProfiles, setImportingProfiles] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [availableModels, setAvailableModels] = useState<string[]>([]);
@@ -112,6 +130,7 @@ export function SettingsPanel({
   const jevSelected = Boolean(settings.jev && settings.jev.mode !== "off");
 
   function updateProvider(provider: Provider) {
+    setProfileNotice(undefined);
     const currentDefaultModel = PROVIDER_DEFAULT_MODELS[settings.provider];
     const shouldReplaceModel =
       !settings.model.trim() || settings.model === currentDefaultModel;
@@ -130,13 +149,21 @@ export function SettingsPanel({
     });
   }
 
+  // Save updates the selected profile, so only a profile that clearly matches is preselected.
+  function findActiveProfile(candidates: AiConfigurationProfile[]) {
+    const sameConnection = candidates.filter((profile) =>
+      (["provider", "apiBaseUrl", "apiKey"] as const).every((key) => profile[key] === settings[key]));
+    return sameConnection.find((profile) => profile.model === settings.model) ||
+      (sameConnection.length === 1 ? sameConnection[0] : undefined);
+  }
+
   async function refreshProfiles() {
     const nextProfiles = await loadConfigurationProfiles();
     setProfiles(nextProfiles);
     setSelectedProfileId((current) =>
       current && nextProfiles.some((profile) => profile.id === current)
         ? current
-        : nextProfiles[0]?.id || "",
+        : findActiveProfile(nextProfiles)?.id || "",
     );
   }
 
@@ -201,14 +228,17 @@ export function SettingsPanel({
     }
   }
 
-  async function handleTestConnection(target?: "jev") {
+  async function handleTestConnection(target?: "jev", connect = false) {
     const showNotice = target === "jev" ? setJevNotice : setProfileNotice;
     setTestingConnection(true);
+    setConnectionFailed(false);
     showNotice("Testing connection...");
     try {
       const result = await onTestConnection(settings, target);
+      if (connect) await onSave();
       showNotice(`${target === "jev" ? "Jev connection" : "Connection"} successful (${result.latencyMs.toLocaleString()} ms).`);
     } catch (error) {
+      setConnectionFailed(target !== "jev");
       showNotice(error instanceof Error ? error.message : String(error));
     } finally {
       setTestingConnection(false);
@@ -263,6 +293,11 @@ export function SettingsPanel({
     setProfileNotice(`Deleted "${selectedProfile.name}".`);
   }
 
+  const canConnect = !testingConnection && hasRequiredCredentials(settings) && Boolean(settings.model.trim());
+  const keyPage = settings.apiKey.trim() ? undefined : API_KEY_PAGES[settings.provider];
+  const speed = SPEED_PRESETS.find((preset) =>
+    settings.maxSteps === preset.maxSteps && settings.maxActionsPerResponse === preset.maxActionsPerResponse &&
+    settings.observationTokenLimit === preset.observationTokenLimit && !!settings.disableThinking === preset.disableThinking);
   const isCustomOrLocal =
     settings.provider === "custom" ||
     settings.provider === "ollama" ||
@@ -348,10 +383,18 @@ export function SettingsPanel({
               }
               type="password"
               spellCheck={false}
+              onKeyDown={(event) => {
+                if (setup && canConnect && event.key === "Enter") void handleTestConnection(undefined, true);
+              }}
             />
           </label>
+          {keyPage ? (
+            <p className="storage-note">
+              No key yet? <a href={keyPage.url} target="_blank" rel="noreferrer">Get one from {keyPage.name}</a>
+            </p>
+          ) : null}
 
-          <div className="model-field-row">
+          <div className="model-field-row" hidden={setup && settings.provider !== "custom" && !!settings.model && !profileNotice}>
             <label className="model-field-label">
               {jevSelected ? "LLM model" : "Model"}
               {availableModels.length > 0 ? (
@@ -398,16 +441,17 @@ export function SettingsPanel({
         <div className="settings-primary-actions">
           <button
             type="button"
-            className="secondary-button button-with-icon"
-            disabled={testingConnection || !hasRequiredCredentials(settings) || !settings.model.trim()}
-            onClick={() => void handleTestConnection()}
+            className={`${setup ? "primary-button" : "secondary-button"} button-with-icon`}
+            disabled={!canConnect}
+            onClick={() => void handleTestConnection(undefined, setup)}
           >
             {testingConnection ? <LoaderCircle className="spin" aria-hidden="true" /> : <Wifi aria-hidden="true" />}
-            {testingConnection ? "Testing..." : "Test Connection"}
+            {testingConnection ? "Testing..." : setup ? "Test and connect" : "Test Connection"}
           </button>
           <button
             type="button"
             className="primary-button button-with-icon"
+            hidden={setup}
             aria-label="Save Settings"
             title={selectedProfile ? `Save settings and update "${selectedProfile.name}"` : "Save settings"}
             disabled={savingSettings}
@@ -419,10 +463,47 @@ export function SettingsPanel({
         </div>
 
         {profileNotice ? (
-          <p className="profile-notice" role="status">{profileNotice}</p>
+          <p className={`profile-notice ${connectionFailed ? "is-error" : ""}`} role="status">{profileNotice}</p>
         ) : null}
       </div>
 
+      {!setup && <>
+      <fieldset className="preferences">
+        <legend>Speed</legend>
+        <div className="speed-options">
+          {SPEED_PRESETS.map(({ label, ...limits }) => (
+            <button key={label} type="button" aria-pressed={speed?.label === label}
+              onClick={() => onChange({ ...settings, ...limits })}>
+              {label}
+            </button>
+          ))}
+        </div>
+        <p className="storage-note">
+          {speed
+            ? "Careful reads more of each page and checks more often. Quick reads less and answers sooner."
+            : "You set your own limits under Advanced. Choosing a speed replaces them."}
+        </p>
+        <label><input type="checkbox" checked={settings.autonomous === true}
+          onChange={event => onChange({ ...settings, autonomous: event.target.checked })} />
+          Work autonomously</label>
+        {settings.autonomous ? (
+          <p className="storage-note">
+            The agent sends forms and makes choices without asking you, in Jev Fast mode too. This can include posts and purchases.
+          </p>
+        ) : null}
+        <label><input type="checkbox" disabled={settings.autonomous === true}
+          checked={!settings.autonomous && settings.askBeforeSending !== false}
+          onChange={event => onChange({ ...settings, askBeforeSending: event.target.checked })} />
+          Ask me before sending forms</label>
+        <label><input type="checkbox" checked={settings.highlightActions !== false}
+          onChange={event => onChange({ ...settings, highlightActions: event.target.checked })} />
+          Highlight what the agent touches</label>
+        <label><input type="checkbox" checked={settings.saveRunHistory}
+          onChange={event => onChange({ ...settings, saveRunHistory: event.target.checked })} />
+          Save run reports on this computer</label>
+      </fieldset>
+      <details className="advanced"><summary>Advanced</summary>
+        <ChatSuggestions hasMessages={false} running={false} onSelect={() => {}} />
       <details className="settings-accordion">
         <summary>
           <span className="accordion-title">
@@ -484,16 +565,16 @@ export function SettingsPanel({
               <Download aria-hidden="true" />
               Export
             </button>
-            <button
-              type="button"
+            <ConfirmButton
               className="danger-button subtle-danger button-with-icon profile-delete-button"
               aria-label="Delete profile"
               title="Delete selected profile"
               disabled={!selectedProfile || savingSettings}
-              onClick={() => void handleDeleteProfile()}
+              confirmLabel="Click again to delete"
+              onConfirm={() => void handleDeleteProfile()}
             >
               <Trash2 aria-hidden="true" />
-            </button>
+            </ConfirmButton>
           </div>
         </div>
       </details>
@@ -502,7 +583,7 @@ export function SettingsPanel({
         <summary>
           <span className="accordion-title">
             <SlidersHorizontal aria-hidden="true" />
-            Advanced
+            Model and limits
           </span>
           <span className="accordion-meta">
             <span className="accordion-badge">{settings.maxSteps} steps</span>
@@ -690,9 +771,11 @@ export function SettingsPanel({
           <p className="storage-note">Optional TypeSafe hybrid action model. Stays independent of AI profiles and profile exports.</p>
         </fieldset>
       </details>
+      </details>
+      </>}
 
       <p className="storage-note settings-footer-note">
-        Stored locally in this browser profile. Use scoped, revocable keys.
+        Your key stays in this browser. Use one that you can limit and cancel.
       </p>
     </section>
   );

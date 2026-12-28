@@ -19,6 +19,15 @@ export function formatFileSize(bytes: number): string {
   return `${size.toFixed(precision)} ${units[unitIndex]}`;
 }
 
+export function bytesToDataUrl(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+  }
+  return `data:application/octet-stream;base64,${btoa(binary)}`;
+}
+
 export function dataUrlToUint8Array(dataUrl: string): Uint8Array {
   const commaIndex = dataUrl.indexOf(",");
   if (commaIndex < 0) {

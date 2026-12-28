@@ -9,8 +9,13 @@ import {
 import {
   AtSign,
   Bot,
+  Check,
   ChevronDown,
   ChevronUp,
+  Copy,
+  Ellipsis,
+  History as HistoryIcon,
+  Globe,
   Image as ImageIcon,
   Info,
   MessageSquarePlus,
@@ -20,6 +25,7 @@ import {
   Quote,
   RotateCcw,
   Send,
+  Settings,
   Sparkles,
   Square,
   Trash2,
@@ -36,6 +42,7 @@ import { MAX_STAGED_UPLOAD_BYTES, formatFileSize } from "../../shared/fileData";
 import { createId } from "../../shared/ids";
 import {
   addStagedUploadFile,
+  CHAT_SUGGESTIONS_KEY,
   loadChatSuggestions,
   loadStagedUploadFiles,
   loadTaskDraft,
@@ -48,6 +55,7 @@ import type {
   AgentChatAttachment,
   AgentChatMessage,
   AgentLogEntry,
+  AiConfigurationProfile,
   ChatSendOptions,
   ChatThread,
   JevSettings,
@@ -55,18 +63,33 @@ import type {
   OpenTabInfo,
   PageSelectionInfo,
   ParallelWorkerStatus,
+  RunReport,
   StagedUploadFile,
 } from "../../shared/types";
+import { RUN_STATUS_LABELS, formatDuration, getRunSteps } from "../runText";
+import type { ActivePage } from "../useActivePage";
+import { ConfirmButton } from "./ConfirmButton";
+import { StepList } from "./StepList";
 import { FileStagingPanel, readFileAsDataUrl } from "./FileStagingPanel";
 import { Markdown } from "./Markdown";
 
 interface ChatPanelProps {
+  /** False while another view covers the chat. */
+  visible?: boolean;
+  profiles?: AiConfigurationProfile[];
+  onChooseProfile?: (id: string) => Promise<void>;
+  onOpenSettings?: () => void;
+  onOpenHistory?: () => void;
+  page?: ActivePage;
+  logs?: AgentLogEntry[];
+  reports?: RunReport[];
   messages: AgentChatMessage[];
   threads?: ChatThread[];
   activeThreadId?: string;
-  currentLog?: AgentLogEntry;
   workers?: ParallelWorkerStatus[];
   running: boolean;
+  /** True while a form waits for the user's approval. */
+  reviewing?: boolean;
   waitingForModel: boolean;
   modelRetryStatus?: ModelRetryStatus;
   disabled: boolean;
@@ -91,13 +114,24 @@ interface ChatPanelProps {
   onClear: () => Promise<void>;
 }
 
+// Errors that a change in Settings can fix.
+const CONNECTION_PROBLEM = /\bAPI key\b|\bmodel name\b|\b40[134]\b|\bprovider rejected\b/i;
+
 export function ChatPanel({
+  visible = true,
+  profiles = [],
+  onChooseProfile,
+  onOpenSettings,
+  onOpenHistory,
+  page,
+  logs = [],
+  reports = [],
   messages,
   threads = [],
   activeThreadId,
-  currentLog,
   workers = [],
   running,
+  reviewing = false,
   waitingForModel,
   modelRetryStatus,
   disabled,
@@ -136,6 +170,7 @@ export function ChatPanel({
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [dropNotice, setDropNotice] = useState<string | undefined>();
   const [renamingThread, setRenamingThread] = useState(false);
+  const [showIdeas, setShowIdeas] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const threadRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -192,7 +227,18 @@ export function ChatPanel({
     }
   }, [incomingPrompt, disabled, busy, running, activeThreadId]);
 
+  const [copiedId, setCopiedId] = useState<string>();
+  async function copyResult(message: AgentChatMessage) {
+    await navigator.clipboard.writeText(message.content);
+    setCopiedId(message.id);
+    window.setTimeout(() => setCopiedId((current) => current === message.id ? undefined : current), 1500);
+  }
+
+  const lastMessage = messages.at(-1);
+  const lastReport = reports.find((report) => report.id === lastMessage?.runId);
+
   useEffect(() => {
+    if (!visible) return;
     threadRef.current?.scrollTo({
       top: threadRef.current.scrollHeight,
       behavior: "smooth",
@@ -200,10 +246,12 @@ export function ChatPanel({
   }, [
     messages.length,
     messages.at(-1)?.content.length,
-    currentLog?.id,
+    logs.at(-1)?.id,
     running,
     waitingForModel,
     modelRetryStatus?.attempt,
+    lastReport?.endedAt,
+    visible,
   ]);
 
   function updateDraft(value: string) {
@@ -349,9 +397,21 @@ export function ChatPanel({
     requestAnimationFrame(() => inputRef.current?.focus());
   }
 
+  async function answer(text: string) {
+    setBusy(true);
+    try {
+      await onSend(text, { threadId: activeThreadId });
+    } catch {
+      updateDraft(text);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function sendMessage() {
     const message = draft.trim();
-    if (!message || disabled || busy) {
+    // A new message would cancel the running task, so that takes the Stop button.
+    if (!message || disabled || busy || running) {
       return;
     }
 
@@ -399,6 +459,26 @@ export function ChatPanel({
     void sendMessage();
   }
 
+  const addMenu = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    function closeMenu(event: PointerEvent) {
+      for (const menu of [addMenu.current, threadMenu.current]) {
+        if (menu && !menu.contains(event.target as Node)) menu.open = false;
+      }
+    }
+    document.addEventListener("pointerdown", closeMenu);
+    return () => document.removeEventListener("pointerdown", closeMenu);
+  }, []);
+
+  const threadMenu = useRef<HTMLDetailsElement>(null);
+  function closeThreadMenu() {
+    if (threadMenu.current) threadMenu.current.open = false;
+  }
+
+  const waitsForAnswer = !running && lastMessage?.kind === "question";
+  const runId = messages.filter((message) => message.role === "user").at(-1)?.runId;
+  const steps = logs.filter((entry) => runId && entry.runId === runId);
+
   const activeThread = threads.find((t) => t.id === activeThreadId);
   const filteredOpenTabs = openTabs.filter((tab) => {
     if (!tabFilter) return true;
@@ -442,7 +522,7 @@ export function ChatPanel({
             ) : (
               <select
                 className="thread-select"
-                aria-label="Chat thread"
+                aria-label="Task title"
                 value={activeThreadId || threads[0]?.id || ""}
                 disabled={running}
                 onChange={(event) => void onSelectThread(event.target.value)}
@@ -455,10 +535,7 @@ export function ChatPanel({
               </select>
             )
           ) : (
-            <div>
-              <span className="agent-kicker">Conversation</span>
-              <h2>Chat with your browser agent</h2>
-            </div>
+            <h2>New task</h2>
           )}
         </div>
 
@@ -468,64 +545,135 @@ export function ChatPanel({
               type="button"
               className="chat-header-btn"
               disabled={running}
-              aria-label="New chat thread"
-              title="New chat thread"
+              aria-label="New task"
+              title="New task"
               onClick={() => void onCreateThread()}
             >
               <MessageSquarePlus aria-hidden="true" />
             </button>
           ) : null}
-          {activeThread && onRenameThread && !renamingThread ? (
+          {onOpenHistory ? (
             <button
               type="button"
               className="chat-header-btn"
               disabled={running}
-              aria-label="Rename thread"
-              title="Rename thread"
-              onClick={() => {
-                setRenameDraft(activeThread.title);
-                setRenamingThread(true);
-              }}
+              aria-label="Past tasks"
+              title={running ? "Past tasks are available when this task ends" : "Past tasks"}
+              onClick={onOpenHistory}
             >
-              <Pencil aria-hidden="true" />
+              <HistoryIcon aria-hidden="true" />
             </button>
           ) : null}
-          {threads.length > 1 && activeThread && onDeleteThread ? (
-            <button
-              type="button"
-              className="chat-clear-button"
-              disabled={running}
-              aria-label="Delete thread"
-              title="Delete thread"
-              onClick={() => void onDeleteThread(activeThread.id)}
-            >
-              <Trash2 aria-hidden="true" />
+          {messages.length > 0 && !running ? (
+            <details className="attach-menu thread-menu" ref={threadMenu}
+              onKeyDown={event => {
+                if (event.key === "Escape") closeThreadMenu();
+              }}>
+              <summary className="chat-header-btn" aria-label="More for this chat" title="More for this chat">
+                <Ellipsis aria-hidden="true" />
+              </summary>
+              <div className="menu-items">
+                {activeThread && onRenameThread ? (
+                  <button type="button" onClick={() => {
+                    closeThreadMenu();
+                    setRenameDraft(activeThread.title);
+                    setRenamingThread(true);
+                  }}>
+                    <Pencil aria-hidden="true" />Rename
+                  </button>
+                ) : null}
+                {threads.length > 1 && activeThread && onDeleteThread ? (
+                  <ConfirmButton className="danger-item" confirmLabel="Click again to delete" onConfirm={() => {
+                    closeThreadMenu();
+                    void onDeleteThread(activeThread.id);
+                  }}>
+                    <Trash2 aria-hidden="true" />Delete chat
+                  </ConfirmButton>
+                ) : (
+                  <ConfirmButton className="danger-item" confirmLabel="Click again to clear" onConfirm={() => {
+                    closeThreadMenu();
+                    void onClear();
+                  }}>
+                    <Trash2 aria-hidden="true" />Clear chat
+                  </ConfirmButton>
+                )}
+              </div>
+            </details>
+          ) : null}
+          {onOpenSettings ? (
+            <button type="button" className="chat-header-btn" aria-label="Settings" title="Settings" onClick={onOpenSettings}>
+              <Settings aria-hidden="true" />
             </button>
-          ) : (
-            <button
-              type="button"
-              className="chat-clear-button"
-              disabled={!messages.length || running}
-              aria-label="Clear chat"
-              title="Clear chat"
-              onClick={() => void onClear()}
-            >
-              <Trash2 aria-hidden="true" />
-            </button>
-          )}
+          ) : null}
         </div>
       </header>
 
       <div className="chat-thread" ref={threadRef} aria-live="polite">
-        <WelcomeMessage />
-        {messages.map((message) => (
-          <ChatMessage
-            key={message.id}
-            message={message}
-            rerunDisabled={disabled || running || busy}
-            onRerun={onRerun}
-          />
-        ))}
+        {!messages.length && !running && <>
+          <WelcomeMessage />
+          <ChatSuggestions manage={false} hasMessages={false} running={running} onSelect={useStarter} />
+        </>}
+        {messages.map((message, index) => {
+          const report = message.role === "assistant" && message.runId && messages[index + 1]?.runId !== message.runId
+            ? reports.find(item => item.id === message.runId && item.endedAt)
+            : undefined;
+          const steps = report ? getRunSteps(report) : [];
+          const failedTask = message.kind === "error" && message === messages.at(-1)
+            ? report?.task || messages.find(item => item.runId === message.runId && item.role === "user")?.content
+            : undefined;
+          return (
+            <div className="task-entry" key={message.id}>
+              <ChatMessage
+                message={message}
+                hideTime={Boolean(report)}
+                copied={copiedId === message.id}
+                onCopy={() => void copyResult(message)}
+                rerunDisabled={disabled || running || busy}
+                onRerun={onRerun}
+              />
+              {message === messages.at(-1) && !running && message.kind === "question" &&
+                message.suggestions?.map((suggestion, index) => (
+                  <button type="button" className="answer-choice" key={index} disabled={disabled || busy}
+                    onClick={() => void answer(suggestion)}>{suggestion}</button>
+                ))}
+              {report?.endedAt && (
+                <details className="task-summary">
+                  <summary>
+                    {RUN_STATUS_LABELS[report.status]}
+                    {" · "}{formatDuration(report.endedAt - report.startedAt)}
+                    {steps.length > 0 && ` · ${steps.length} ${steps.length === 1 ? "step" : "steps"}`}
+                  </summary>
+                  {steps.length > 0 && <ol>{steps.map((step, index) => <li key={index}>{step}</li>)}</ol>}
+                  <p>
+                    {report.usage.totalTokens.toLocaleString()} tokens used
+                    {report.usage.estimatedCostUsd != null && `, about $${report.usage.estimatedCostUsd.toFixed(4)}`}
+                  </p>
+                  <button type="button" className="answer-choice" onClick={() => {
+                    const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }));
+                    const link = document.createElement("a");
+                    link.href = url;
+                    link.download = "task-report.json";
+                    link.click();
+                    URL.revokeObjectURL(url);
+                  }}>Export report</button>
+                </details>
+              )}
+              {message === lastMessage && message.role === "user" && !running && lastReport?.status === "stopped" && (
+                <p className="task-stopped" role="status">Stopped. The page is as the agent left it.</p>
+              )}
+              {failedTask && !running && (
+                <button type="button" className="answer-choice" disabled={disabled || busy}
+                  onClick={() => void onRerun(failedTask, { retryRunId: message.runId })}>
+                  Continue from this page
+                </button>
+              )}
+              {message.kind === "error" && message === lastMessage && !running && onOpenSettings &&
+                CONNECTION_PROBLEM.test(message.content) && (
+                <button type="button" className="answer-choice" onClick={onOpenSettings}>Open Settings</button>
+              )}
+            </div>
+          );
+        })}
         {running && workers.length > 0 ? (
           <div className="worker-pill-strip" role="region" aria-label="Parallel tab workers">
             {workers.map((worker) => {
@@ -572,24 +720,22 @@ export function ChatPanel({
             })}
           </div>
         ) : null}
-        {running && currentLog && currentLog.message !== modelRetryStatus?.message ? (
-          <div className={`chat-action-log ${currentLog.level}`} role="status" aria-label="Current action">
-            <span className="chat-action-dot" aria-hidden="true" />
-            <span className="chat-action-message">{currentLog.message}</span>
-            <time>{formatLogTime(currentLog.timestamp)}</time>
-          </div>
+        {running ? (
+          <StepList key={runId} steps={steps} status={
+            reviewing ? "Waiting for your approval above"
+              : waitingForModel ? (steps.length ? "Deciding what to do next…" : "Reading the page…")
+                : "Working on the page…"
+          } />
         ) : null}
-        {running && modelRetryStatus ? (
-          <ModelRetryIndicator status={modelRetryStatus} />
-        ) : running && waitingForModel ? (
-          <div className="model-waiting-status" role="status">
-            <Sparkles aria-hidden="true" />
-            <span>Polishing the next thought...</span>
-          </div>
-        ) : null}
+        {running && modelRetryStatus ? <ModelRetryIndicator status={modelRetryStatus} /> : null}
       </div>
 
-      <ChatSuggestions hasMessages={messages.length > 0} running={running} onSelect={useStarter} />
+      {showIdeas && messages.length > 0 && !running ? (
+        <ChatSuggestions manage={false} hasMessages={false} running={running} onSelect={(value) => {
+          setShowIdeas(false);
+          useStarter(value);
+        }} />
+      ) : null}
 
       {jevActive ? (
         <aside className="jev-chat-notice" role="note" aria-label="Jev capabilities">
@@ -721,6 +867,16 @@ export function ChatPanel({
           </div>
         ) : null}
 
+        {page && !running ? (
+          <p className="composer-page">
+            {page.host ? <>
+              <Globe aria-hidden="true" />
+              <span title={page.title}>{page.title || page.host}</span>
+              {page.title && page.title !== page.host ? <small>{page.host}</small> : null}
+            </> : <span>The agent can't work on this page. Open a website, or just ask a question.</span>}
+          </p>
+        ) : null}
+
         <div className="chat-composer-input">
           <label className="sr-only" htmlFor="chat-message">Message</label>
           <textarea
@@ -728,7 +884,12 @@ export function ChatPanel({
             id="chat-message"
             value={draft}
             rows={2}
-            placeholder="Ask anything, type @ for tabs, or paste a screenshot..."
+            placeholder={
+              running ? "You can write your next message now and send it when this task ends"
+                : waitsForAnswer ? "Type your answer"
+                  : messages.length ? "Ask for a change or a next step"
+                    : "Describe a task or ask about this page"
+            }
             disabled={busy}
             onChange={(event) => updateDraft(event.target.value)}
             onPaste={handlePaste}
@@ -739,43 +900,65 @@ export function ChatPanel({
         {dropNotice ? <p className="composer-drop-notice" role="status">{dropNotice}</p> : null}
 
         <div className="chat-composer-footer">
-          <div className="composer-tools">
-            <FileStagingPanel
-              disabled={busy}
-              externalFiles={stagedFiles}
-              onFilesChange={setStagedFiles}
-              hideChips
-            />
-            {onListOpenTabs ? (
-              <button
-                type="button"
-                className={`icon-button ${selectedTabs.length > 0 ? "has-file" : ""}`}
-                title="Attach open tabs (@tab)"
-                aria-label="Attach open tabs"
+          <details className="attach-menu" ref={addMenu}
+            onKeyDown={event => {
+              if (event.key === "Escape") event.currentTarget.open = false;
+            }}>
+            <summary aria-label="Add context" title="Add files, tabs or selected text"><Plus /></summary>
+            <div className="composer-tools" onClick={event => {
+              if ((event.target as HTMLElement).closest("button") && addMenu.current) addMenu.current.open = false;
+            }}>
+              <FileStagingPanel
                 disabled={busy}
-                onClick={() => (tabPickerOpen ? setTabPickerOpen(false) : void openTabPicker())}
-              >
-                <AtSign aria-hidden="true" />
-              </button>
-            ) : null}
-            {onGetPageSelection ? (
-              <button
-                type="button"
-                className={`icon-button ${selectionContext ? "has-file" : ""}`}
-                title="Attach highlighted text from active page"
-                aria-label="Attach page selection"
-                disabled={busy}
-                onClick={() => void captureSelection()}
-              >
-                <Quote aria-hidden="true" />
-              </button>
-            ) : null}
-          </div>
+                externalFiles={stagedFiles}
+                onFilesChange={setStagedFiles}
+                hideChips
+              />
+              {onListOpenTabs ? (
+                <button
+                  type="button"
+                  className={`icon-button ${selectedTabs.length > 0 ? "has-file" : ""}`}
+                  title="Attach open tabs (@tab)"
+                  aria-label="Attach open tabs"
+                  disabled={busy}
+                  onClick={() => (tabPickerOpen ? setTabPickerOpen(false) : void openTabPicker())}
+                >
+                  <AtSign aria-hidden="true" />
+                </button>
+              ) : null}
+              {onGetPageSelection ? (
+                <button
+                  type="button"
+                  className={`icon-button ${selectionContext ? "has-file" : ""}`}
+                  title="Attach highlighted text from active page"
+                  aria-label="Attach page selection"
+                  disabled={busy}
+                  onClick={() => void captureSelection()}
+                >
+                  <Quote aria-hidden="true" />
+                </button>
+              ) : null}
+              {messages.length > 0 && !running ? (
+                <button type="button" className="icon-button" aria-label="Suggestions" onClick={() => setShowIdeas(!showIdeas)}>
+                  <Sparkles aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+          </details>
 
-          <p className="composer-model" title={synthesisModel ? `${model} · Synthesis: ${synthesisModel}` : model}>
-            <span>{jevActive ? "LLM:" : "Model:"}</span> {model || "Not configured"}
-            {synthesisModel ? <span className="composer-model-secondary"> · {synthesisModel}</span> : null}
-          </p>
+          <label className="composer-model">
+            <select aria-label="Model connection" value="" disabled={busy || running}
+              onChange={event => {
+                const id = event.target.value;
+                if (id === "settings") onOpenSettings?.();
+                else void onChooseProfile?.(id).catch(error => setDropNotice(String(error)));
+              }}>
+              <option value="" disabled>{jevActive ? "LLM: " : "Model: "}{model || "none"}</option>
+              {profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name} ({profile.model})</option>)}
+              <option value="settings">Manage models…</option>
+            </select>
+            {synthesisModel && <span className="composer-model-secondary">{synthesisModel}</span>}
+          </label>
 
           <button
             type="button"
@@ -801,7 +984,7 @@ export function ModelRetryIndicator({ status }: { status: ModelRetryStatus }) {
     <div className="model-retry-status" role="status" aria-label="Model request retry">
       <RotateCcw aria-hidden="true" />
       <span>
-        <strong>Model timed out. Retrying request...</strong>
+        <strong>{status.title || "Model timed out. Retrying request..."}</strong>
         <small>{status.message}</small>
       </span>
       <b>{nextAttempt}/{status.maxAttempts}</b>
@@ -809,11 +992,13 @@ export function ModelRetryIndicator({ status }: { status: ModelRetryStatus }) {
   );
 }
 
-function ChatSuggestions({
+export function ChatSuggestions({
+  manage = true,
   hasMessages,
   running,
   onSelect,
 }: {
+  manage?: boolean;
   hasMessages: boolean;
   running: boolean;
   onSelect: (suggestion: string) => void;
@@ -830,15 +1015,22 @@ function ChatSuggestions({
 
   useEffect(() => {
     let mounted = true;
-    void loadChatSuggestions()
+    const refresh = () => void loadChatSuggestions()
       .then((stored) => {
         if (mounted) {
           setSuggestions(stored);
         }
       })
       .catch(() => undefined);
+    // The chat stays mounted while suggestions are edited in Settings.
+    const onStorageChange = (changes: Record<string, unknown>) => {
+      if (CHAT_SUGGESTIONS_KEY in changes) refresh();
+    };
+    refresh();
+    chrome.storage.onChanged?.addListener(onStorageChange);
     return () => {
       mounted = false;
+      chrome.storage.onChanged?.removeListener(onStorageChange);
     };
   }, []);
 
@@ -925,7 +1117,7 @@ function ChatSuggestions({
 
   return (
     <div className={`chat-suggestions ${editing ? "is-editing" : ""} ${expanded ? "is-expanded" : "is-collapsed"}`}>
-      <div className="chat-suggestions-header">
+      {manage ? <div className="chat-suggestions-header">
         <span><Sparkles aria-hidden="true" />Suggestions</span>
         <div className="chat-suggestion-actions">
           {editing ? (
@@ -933,11 +1125,11 @@ function ChatSuggestions({
               <RotateCcw aria-hidden="true" />
               <span>Reset</span>
             </button>
-          ) : (
+          ) : manage ? (
             <button type="button" className="suggestion-manage-button" disabled={running} aria-label="Edit suggestions" title="Edit suggestions" onClick={beginEditing}>
               <Pencil aria-hidden="true" />
             </button>
-          )}
+          ) : null}
           <button
             type="button"
             className="suggestion-toggle-button"
@@ -951,7 +1143,7 @@ function ChatSuggestions({
             {expanded ? <ChevronDown aria-hidden="true" /> : <ChevronUp aria-hidden="true" />}
           </button>
         </div>
-      </div>
+      </div> : null}
 
       {expanded && editing ? (
         <div className="suggestion-editor" aria-label="Edit chat suggestions">
@@ -1004,12 +1196,11 @@ function ChatSuggestions({
       ) : expanded ? (
         <div className="chat-starters" id="chat-suggestion-content" aria-label="Chat starters">
           {suggestions.map((suggestion) => (
-            <button key={suggestion} type="button" disabled={running} onClick={() => onSelect(suggestion)}>
-              <Sparkles aria-hidden="true" />
+            <button key={suggestion} type="button" disabled={running} onClick={manage ? beginEditing : () => onSelect(suggestion)}>
               <span>{suggestion}</span>
             </button>
           ))}
-          {suggestions.length === 0 ? (
+          {manage && suggestions.length === 0 ? (
             <button type="button" className="empty-suggestion-button" disabled={running} onClick={beginEditing}>
               <Plus aria-hidden="true" />
               <span>Add a suggestion</span>
@@ -1031,8 +1222,8 @@ function WelcomeMessage() {
     <div className="chat-row assistant-row welcome-row">
       <span className="chat-avatar" aria-hidden="true"><Bot /></span>
       <div className="chat-bubble assistant-bubble">
-        <strong>Hello. What can I help with?</strong>
-        <p>Ask about the current page, request a summary, or describe a browser task.</p>
+        <strong>What do you need done?</strong>
+        <p>Ask about this page, or describe a task and watch it happen.</p>
       </div>
     </div>
   );
@@ -1040,10 +1231,16 @@ function WelcomeMessage() {
 
 function ChatMessage({
   message,
+  hideTime,
+  copied,
+  onCopy,
   rerunDisabled,
   onRerun,
 }: {
   message: AgentChatMessage;
+  hideTime: boolean;
+  copied: boolean;
+  onCopy: () => void;
   rerunDisabled: boolean;
   onRerun: (message: string) => Promise<void>;
 }) {
@@ -1069,7 +1266,7 @@ function ChatMessage({
             ))}
           </div>
         ) : null}
-        <div className={`chat-bubble ${isUser ? "user-bubble" : "assistant-bubble"} ${message.streaming ? "is-streaming" : ""}`}>
+        <div className={`chat-bubble ${isUser ? "user-bubble" : "assistant-bubble"} ${message.streaming ? "is-streaming" : ""} ${message.kind === "error" ? "error-bubble" : ""}`}>
           {isUser ? (
             <p>{message.content}</p>
           ) : (
@@ -1081,16 +1278,22 @@ function ChatMessage({
         </div>
         <div className="chat-message-footer">
           <time>{formatMessageTime(message.timestamp)}</time>
-          {!isUser && message.responseTimeMs !== undefined ? (
+          {!isUser && !hideTime && message.responseTimeMs !== undefined ? (
             <span className="chat-response-time">{formatResponseTime(message.responseTimeMs)}</span>
+          ) : null}
+          {!isUser && message.kind === "answer" && !message.streaming ? (
+            <button type="button" className="chat-copy-button" onClick={onCopy}>
+              {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+              {copied ? "Copied" : "Copy"}
+            </button>
           ) : null}
           {isUser ? (
             <button
               type="button"
               className="chat-rerun-button"
               disabled={rerunDisabled}
-              aria-label="Rerun message"
-              title="Rerun message"
+              aria-label="Run again"
+              title="Run again"
               onClick={() => void onRerun(message.content)}
             >
               <RotateCcw aria-hidden="true" />
@@ -1123,12 +1326,4 @@ function formatResponseTime(responseTimeMs: number): string {
   const minutes = Math.floor(roundedSeconds / 60);
   const seconds = roundedSeconds % 60;
   return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
-}
-
-function formatLogTime(timestamp: number): string {
-  return new Intl.DateTimeFormat(undefined, {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  }).format(timestamp);
 }
