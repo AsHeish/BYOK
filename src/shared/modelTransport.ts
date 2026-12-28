@@ -10,6 +10,17 @@ export interface ModelTransportFetchRequest {
   stream?: boolean;
 }
 
+export interface PdfReadLimits {
+  maxPages: number;
+  maxChars: number;
+}
+
+export interface ModelTransportReadPdfRequest extends PdfReadLimits {
+  type: "MODEL_TRANSPORT_READ_PDF";
+  requestId: string;
+  dataUrl: string;
+}
+
 export interface ModelTransportCancelRequest {
   type: "MODEL_TRANSPORT_CANCEL";
   requestId: string;
@@ -29,7 +40,20 @@ export interface ModelTransportFetchResult {
     status: number;
     statusText: string;
     responseText: string;
+    retryAfter?: string;
+    shouldRetry?: string;
   };
+}
+
+export interface PdfPages {
+  pageCount: number;
+  pages: string[];
+}
+
+export interface ModelTransportPdfResult {
+  type: "MODEL_TRANSPORT_PDF_RESULT";
+  requestId: string;
+  pdf: PdfPages;
 }
 
 export interface ModelTransportFetchError {
@@ -44,10 +68,22 @@ export interface ModelTransportHeartbeat {
 
 export type BackgroundToModelTransportMessage =
   | ModelTransportFetchRequest
+  | ModelTransportReadPdfRequest
   | ModelTransportCancelRequest;
 
 export type ModelTransportToBackgroundMessage =
   | ModelTransportStreamChunk
   | ModelTransportFetchResult
+  | ModelTransportPdfResult
   | ModelTransportFetchError
   | ModelTransportHeartbeat;
+export function readRetryHeaders(response: Response): {
+  retryAfter?: string;
+  shouldRetry?: string;
+} {
+  if (response.ok) return {};
+  return {
+    retryAfter: response.headers?.get("retry-after") ?? undefined,
+    shouldRetry: response.headers?.get("x-should-retry") ?? undefined,
+  };
+}

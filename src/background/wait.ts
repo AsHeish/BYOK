@@ -1,4 +1,4 @@
-import type { AgentAction } from "../shared/types";
+import type { AgentAction, SettlementEvidence } from "../shared/types";
 
 export interface DomStabilityProgress {
   signature?: string;
@@ -9,6 +9,8 @@ export interface DomStabilityProgress {
 export interface DomSettlementSample {
   signature: string;
   readyState: DocumentReadyState;
+  evidence?: SettlementEvidence;
+  completedRequests?: number;
 }
 
 export interface DomSettlementResult {
@@ -24,11 +26,25 @@ interface DomSettlementOptions {
   maximumSamples: number;
 }
 
+// Without evidence that the page is ready: at least one second, the last 500ms of it
+// unchanged, and never more than 3 seconds.
 const DEFAULT_SETTLEMENT_OPTIONS: DomSettlementOptions = {
-  sampleIntervalMs: 200,
-  requiredStableSamples: 3,
-  minimumSamples: 4,
+  sampleIntervalMs: 100,
+  requiredStableSamples: 6,
+  minimumSamples: 10,
+  maximumSamples: 30,
+};
+
+// Navigations already waited for the tab to finish loading, so 1.5 seconds is the limit.
+export const NAVIGATION_SETTLEMENT_OPTIONS: Partial<DomSettlementOptions> = {
+  minimumSamples: 15,
   maximumSamples: 15,
+};
+
+// Consecutive quiet samples that end the wait early once there is evidence.
+const EARLY_STABLE_SAMPLES: Record<SettlementEvidence, number> = {
+  responded: 4,
+  "new-view": 6,
 };
 
 const AUTO_SETTLE_ACTION_TYPES = new Set<AgentAction["type"]>([
@@ -73,14 +89,21 @@ export async function waitForDomSettlement(
 ): Promise<DomSettlementResult> {
   const config = { ...DEFAULT_SETTLEMENT_OPTIONS, ...options };
   let previousSignature: string | undefined;
+  let previousRequests: number | undefined;
   let stableSamples = 0;
+  let readySamples = 0;
+  const startedAt = Date.now();
 
   for (let sampleCount = 1; sampleCount <= config.maximumSamples; sampleCount += 1) {
     if (isCancelled()) {
       return { settled: false, cancelled: true, sampleCount: sampleCount - 1 };
     }
 
-    await pause(config.sampleIntervalMs);
+    // Sampling on a fixed schedule keeps slow page checks from stretching the wait.
+    const nextSampleAt = startedAt + sampleCount * config.sampleIntervalMs;
+    await pause(
+      Math.max(nextSampleAt - Date.now(), config.sampleIntervalMs / 2),
+    );
     if (isCancelled()) {
       return { settled: false, cancelled: true, sampleCount: sampleCount - 1 };
     }
@@ -89,6 +112,7 @@ export async function waitForDomSettlement(
     if (!sample) {
       previousSignature = undefined;
       stableSamples = 0;
+      readySamples = 0;
       continue;
     }
 
@@ -99,10 +123,25 @@ export async function waitForDomSettlement(
       sample.readyState,
       config.requiredStableSamples,
     );
+    const isQuiet =
+      progress.stableSamples > 1 &&
+      sample.completedRequests === previousRequests;
     previousSignature = progress.signature;
+    previousRequests = sample.completedRequests;
     stableSamples = progress.stableSamples;
+    if (!sample.evidence || sample.readyState !== "complete") {
+      readySamples = 0;
+    } else {
+      readySamples = isQuiet ? readySamples + 1 : 1;
+    }
 
-    if (sampleCount >= config.minimumSamples && progress.matched) {
+    const isReadyEarly =
+      sample.evidence !== undefined &&
+      readySamples >= EARLY_STABLE_SAMPLES[sample.evidence];
+    if (
+      isReadyEarly ||
+      (sampleCount >= config.minimumSamples && progress.matched)
+    ) {
       return { settled: true, cancelled: false, sampleCount };
     }
   }

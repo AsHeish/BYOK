@@ -1,6 +1,10 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { MODEL_TRANSPORT_PORT_NAME } from "../shared/modelTransport";
-import { registerModelTransportBroker, requestModelThroughSidePanel } from "./modelTransport";
+import {
+  readPdfThroughSidePanel,
+  registerModelTransportBroker,
+  requestModelThroughSidePanel,
+} from "./modelTransport";
 
 interface MockEvent<T extends (...args: never[]) => void> {
   addListener: ReturnType<typeof vi.fn>;
@@ -58,6 +62,32 @@ describe("side-panel model transport broker", () => {
       status: 200,
       responseText: "response body",
     });
+  });
+
+  it("reads a PDF in the connected side panel", async () => {
+    currentPort = connectPort();
+    const pdfPromise = readPdfThroughSidePanel(
+      new TextEncoder().encode("%PDF"),
+      { maxPages: 20, maxChars: 500 },
+      new AbortController().signal,
+    );
+    const request = currentPort.postMessage.mock.calls[0][0];
+    expect(request).toEqual({
+      type: "MODEL_TRANSPORT_READ_PDF",
+      requestId: expect.any(String),
+      dataUrl: "data:application/octet-stream;base64,JVBERg==",
+      maxPages: 20,
+      maxChars: 500,
+    });
+
+    const pdf = { pageCount: 1, pages: ["Hello"] };
+    currentPort.messages.emit({
+      type: "MODEL_TRANSPORT_PDF_RESULT",
+      requestId: request.requestId,
+      pdf,
+    });
+
+    await expect(pdfPromise).resolves.toEqual(pdf);
   });
 
   it("propagates request cancellation to the side-panel fetch", async () => {

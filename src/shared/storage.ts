@@ -38,7 +38,7 @@ const TASK_DRAFT_KEY = "byokAgentTaskDraft";
 const CHAT_MESSAGES_KEY = "byokAgentChatMessages";
 const CHAT_THREADS_KEY = "byokAgentChatThreads";
 const ACTIVE_CHAT_THREAD_KEY = "byokAgentActiveChatThreadId";
-const CHAT_SUGGESTIONS_KEY = "byokAgentChatSuggestions";
+export const CHAT_SUGGESTIONS_KEY = "byokAgentChatSuggestions";
 const CONFIG_PROFILES_KEY = "byokAgentConfigProfiles";
 // Placeholder profile seeded by retired Jev Only builds; never shown or imported.
 const LEGACY_JEV_PROFILE_ID = "profile-jev-default";
@@ -169,6 +169,9 @@ export async function loadSettings(): Promise<AgentSettings> {
     outputTokenCostPerMillion: normalizeOptionalPrice(
       raw?.outputTokenCostPerMillion,
     ),
+    autonomous: raw?.autonomous === true,
+    askBeforeSending: raw?.askBeforeSending !== false,
+    highlightActions: raw?.highlightActions !== false,
     saveRunHistory: raw?.saveRunHistory !== false,
     theme:
       raw?.theme === "light" || raw?.theme === "dark"
@@ -851,6 +854,11 @@ function normalizeChatMessages(value: unknown): AgentChatMessage[] {
         id: id.slice(0, 120),
         role,
         content: content.slice(0, MAX_CHAT_MESSAGE_CHARS),
+        ...(kind === "question" && Array.isArray(raw.suggestions) ? {
+          suggestions: raw.suggestions.filter((text): text is string =>
+            typeof text === "string" && !!text.trim() && text.length <= 100
+          ).slice(0, 3)
+        } : {}),
         kind,
         timestamp: finiteNumber(raw.timestamp, Date.now()),
         runId: optionalString(raw.runId)?.slice(0, 120),
@@ -1069,6 +1077,7 @@ function normalizeEvidence(value: unknown): RunEvidence | undefined {
     id,
     kind,
     summary,
+    step: optionalString(raw.step),
     tabAlias: optionalString(raw.tabAlias),
     url: optionalString(raw.url),
     createdAt: finiteNumber(raw.createdAt, Date.now()),
@@ -1080,6 +1089,7 @@ function sanitizeEvidence(evidence: RunEvidence): RunEvidence {
     ...evidence,
     id: evidence.id.slice(0, 120),
     summary: evidence.summary.slice(0, MAX_EVIDENCE_SUMMARY_CHARS),
+    step: evidence.step?.slice(0, 200),
     tabAlias: evidence.tabAlias?.slice(0, 120),
     url: evidence.url?.slice(0, 2_000),
   };

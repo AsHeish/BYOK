@@ -1,4 +1,5 @@
-import { extractPageData, getDocumentId, getElementFingerprint, getFormStateFingerprint, getMappedElement, getScrollContainer, observePage } from "./domMap";
+import { extractPageData, getDocumentId, getElementFingerprint, getFormStateFingerprint, getHitElement, getMappedElement, getScrollContainer, observePage } from "./domMap";
+import { trackPageResponse } from "./settlement";
 import type { AgentAction, ContentActionResult } from "../shared/types";
 
 type ElementLookup = { ok: true; value: HTMLElement } | { ok: false; message: string; recoverable?: boolean };
@@ -70,11 +71,14 @@ const editableContextSelector = [
   ".MuiAutocomplete-root"
 ].join(",");
 
-export async function executeAction(action: AgentAction): Promise<ContentActionResult> {
+export async function executeAction(action: AgentAction, trackResponse = false): Promise<ContentActionResult> {
   if (action.guard) {
     const refusal = validateActionGuard(action);
     if (refusal) return { ok: false, recoverable: true, notExecuted: true, message: refusal };
     consumedGuards.add(action.guard.id);
+  }
+  if (!["navigate", "extract", "ask_user", "done"].includes(action.type)) {
+    trackPageResponse(trackResponse ? action : undefined);
   }
   switch (action.type) {
     case "click":
@@ -176,7 +180,7 @@ function validateActionGuard(action: AgentAction, afterFocus = false): string | 
         return "The target frame is covered by another element.";
       }
     }
-    let hit = getHitElement(target, clientX, clientY);
+    let hit = getHitElement(target.ownerDocument, clientX, clientY);
     if (isTargetHit(target, hit, choiceClick)) continue;
     // Inner scroll containers and sticky bars can hide a target whose center is inside the window.
     surface.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
@@ -185,7 +189,7 @@ function validateActionGuard(action: AgentAction, afterFocus = false): string | 
     const retryX = retryRect.left + retryRect.width / 2;
     const retryY = retryRect.top + retryRect.height / 2;
     const retryInView = retryX >= 0 && retryY >= 0 && retryX < view.innerWidth && retryY < view.innerHeight;
-    hit = retryInView ? getHitElement(target, retryX, retryY) : null;
+    hit = retryInView ? getHitElement(target.ownerDocument, retryX, retryY) : null;
     if (!isTargetHit(target, hit, choiceClick)) {
       console.warn("[BYOK Agent] Guarded target is covered.", {
         action: action.type, elementId: id, target, hit, point: { x: retryX, y: retryY },
@@ -195,16 +199,6 @@ function validateActionGuard(action: AgentAction, afterFocus = false): string | 
     }
   }
   return undefined;
-}
-
-function getHitElement(target: HTMLElement, clientX: number, clientY: number): Element | null {
-  let hit = target.ownerDocument.elementFromPoint(clientX, clientY);
-  while (hit?.shadowRoot?.elementFromPoint) {
-    const inner = hit.shadowRoot.elementFromPoint(clientX, clientY);
-    if (!inner || inner === hit) break;
-    hit = inner;
-  }
-  return hit;
 }
 
 function isTargetHit(target: HTMLElement, hit: Element | null, choiceClick: boolean): boolean {

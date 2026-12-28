@@ -1,0 +1,706 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Browser agent: UI revamp</title>
+<style>
+  :root {
+    --canvas: #e9edf1; --panel: #ffffff; --soft: #f3f5f8; --ink: #17212b; --muted: #546270;
+    --line: #d6dde4; --mark: #ffd23f; --mark-soft: #fff3c2; --mark-ink: #3d3000;
+    --ok: #1c7047; --stop: #b3261e; --shadow: 0 1px 2px rgb(23 33 43 / .08), 0 12px 32px rgb(23 33 43 / .10);
+    color-scheme: light;
+  }
+  :root[data-theme="dark"] {
+    --canvas: #0f151b; --panel: #18212a; --soft: #212c37; --ink: #e8edf2; --muted: #a0aebb;
+    --line: #313e4a; --mark: #ffd23f; --mark-soft: #43390f; --mark-ink: #ffe9a0;
+    --ok: #74d3a0; --stop: #ff8f85; --shadow: 0 1px 2px rgb(0 0 0 / .4), 0 12px 32px rgb(0 0 0 / .35);
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--canvas); color: var(--ink); font: 15px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+  h1, h2, h3, p, ul, ol, dl, dd { margin: 0; padding: 0; }
+  h1, h2 { font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; text-wrap: balance; letter-spacing: -.01em; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 40px 24px 72px; }
+
+  /* Document intro and controls */
+  .intro { display: grid; gap: 10px; max-width: 68ch; margin-bottom: 28px; }
+  .intro h1 { font-size: clamp(28px, 4vw, 40px); line-height: 1.12; font-weight: 650; }
+  .intro p { color: var(--muted); font-size: 16px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+  .seg { display: flex; flex-wrap: wrap; gap: 4px; }
+  .seg button { border: 1px solid transparent; background: none; border-radius: 8px; padding: 6px 11px; color: var(--muted); }
+  .seg button:hover { color: var(--ink); background: var(--panel); }
+  .seg button[aria-pressed="true"] { background: var(--ink); color: var(--panel); }
+  .note { color: var(--muted); font-size: 13.5px; margin-top: 12px; }
+
+  /* Stage: a web page with the side panel beside it */
+  .stage { display: grid; grid-template-columns: minmax(0, 1fr) 392px; height: 720px; border-radius: 14px; overflow: hidden; background: var(--panel); box-shadow: var(--shadow); }
+  .page { position: relative; background: #fbfaf8; color: #2a2a28; padding: 28px 32px; overflow: hidden; border-right: 1px solid var(--line); color-scheme: light; }
+  .page header { display: flex; justify-content: space-between; gap: 16px; font-size: 14px; color: #66645f; padding-bottom: 16px; border-bottom: 1px solid #e4e1da; }
+  .page header b { color: #2a2a28; }
+  .page h2 { font-size: 25px; margin: 20px 0 14px; font-weight: 600; }
+  .filters { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+  .filters label, .quote label { font-size: 13px; color: #66645f; display: grid; gap: 4px; }
+  .page select, .page input { background: #fff; border: 1px solid #cbc7be; border-radius: 6px; padding: 6px 9px; color: #2a2a28; }
+  .desks { width: 100%; border-collapse: collapse; font-size: 14.5px; }
+  .desks th { text-align: left; font-weight: 500; color: #66645f; font-size: 13px; }
+  .desks th, .desks td { padding: 9px 8px; border-bottom: 1px solid #ebe8e1; }
+  .desks .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .quote { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-top: 22px; }
+  .quote input { width: 90px; } .quote input.place { width: 170px; }
+  .quote button { background: #37463c; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; }
+  .ring { position: absolute; border: 3px solid var(--mark); border-radius: 8px; background: rgb(255 210 63 / .16); pointer-events: none; opacity: 0; transition: all .28s cubic-bezier(.3,.7,.3,1); }
+  .ring.on { opacity: 1; }
+
+  /* Panel shell */
+  .panel { display: flex; flex-direction: column; min-height: 0; background: var(--panel); position: relative; }
+  .bar { display: flex; align-items: center; gap: 4px; padding: 8px 8px 8px 12px; border-bottom: 1px solid var(--line); }
+  .bar .title { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; border: 0; background: none; text-align: left; padding: 6px 8px; border-radius: 8px; font-weight: 600; }
+  .bar .title span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .icon { display: grid; place-items: center; width: 34px; height: 34px; border: 0; border-radius: 8px; background: none; color: var(--muted); }
+  .bar .title:hover, .icon:hover { background: var(--soft); color: var(--ink); }
+  .body { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 16px; display: flex; flex-direction: column; gap: 16px; }
+  .body h2 { font-size: 21px; line-height: 1.25; font-weight: 620; }
+  .body h3 { font-size: 14px; font-weight: 600; }
+  .quiet { color: var(--muted); font-size: 13.5px; }
+
+  .btn { border: 1px solid var(--line); background: var(--panel); border-radius: 9px; padding: 8px 14px; font-weight: 550; }
+  .btn:hover { background: var(--soft); }
+  .btn.primary { background: var(--ink); border-color: var(--ink); color: var(--panel); }
+  .btn.primary:hover { opacity: .9; }
+  .btn.stop { color: var(--stop); border-color: currentColor; }
+  .btn.wide { width: 100%; padding: 11px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; }
+
+  /* Ready */
+  .ideas { list-style: none; display: grid; }
+  .ideas button { width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line); background: none; padding: 12px 4px; }
+  .ideas button:hover { background: var(--soft); }
+  .ideas li:last-child button { border-bottom: 0; }
+
+  /* Task thread */
+  .ask { align-self: flex-end; max-width: 88%; background: var(--soft); border-radius: 12px 12px 3px 12px; padding: 9px 13px; overflow-wrap: anywhere; }
+  .now { display: grid; gap: 2px; }
+  .now b { font-size: 17px; font-weight: 620; }
+  .steps { list-style: none; display: grid; }
+  .steps button { width: 100%; display: grid; grid-template-columns: 20px 1fr auto; gap: 9px; align-items: baseline; border: 0; background: none; text-align: left; padding: 7px 8px; border-radius: 8px; }
+  .steps button:hover { background: var(--soft); }
+  .steps .dot { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid var(--muted); justify-self: center; align-self: center; }
+  .steps .did .dot { background: var(--ok); border-color: var(--ok); }
+  .steps .doing button { background: var(--mark-soft); color: var(--mark-ink); }
+  .steps .doing .dot { background: var(--mark); border-color: var(--mark-ink); animation: pulse 1.1s ease-in-out infinite; }
+  .steps time { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  @keyframes pulse { 50% { transform: scale(1.35); } }
+
+  .decide { border: 2px solid var(--mark); border-radius: 12px; padding: 14px; display: grid; gap: 12px; }
+  .facts { display: grid; grid-template-columns: auto 1fr; gap: 5px 14px; font-size: 14px; }
+  .facts dt { color: var(--muted); } .facts dd { overflow-wrap: anywhere; }
+
+  .answer { display: grid; gap: 12px; }
+  .answer table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .answer th { text-align: left; color: var(--muted); font-weight: 500; font-size: 13px; }
+  .answer th, .answer td { padding: 7px 4px; border-bottom: 1px solid var(--line); }
+  .answer .num { text-align: right; font-variant-numeric: tabular-nums; }
+  details > summary { cursor: pointer; color: var(--muted); font-size: 13.5px; padding: 6px 0; }
+  details[open] > summary { color: var(--ink); }
+
+  .tabs { list-style: none; display: grid; gap: 14px; }
+  .tabs .top { display: flex; justify-content: space-between; gap: 10px; }
+  .meter { height: 5px; border-radius: 3px; background: var(--soft); overflow: hidden; margin: 6px 0 4px; }
+  .meter i { display: block; height: 100%; background: var(--mark); }
+  .meter.full i { background: var(--ok); }
+
+  /* Composer */
+  .composer { border-top: 1px solid var(--line); padding: 10px 12px 12px; display: grid; gap: 8px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; background: var(--soft); border: 0; border-radius: 7px; padding: 4px 9px; max-width: 100%; }
+  .chip svg { width: 14px; height: 14px; }
+  .composer textarea { width: 100%; resize: none; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 10px 12px; min-height: 68px; }
+  .composer .foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .menu { position: absolute; bottom: 150px; left: 12px; right: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 11px; box-shadow: var(--shadow); padding: 6px; }
+  .menu button { width: 100%; border: 0; background: none; text-align: left; padding: 9px 10px; border-radius: 7px; }
+  .menu button:hover { background: var(--soft); }
+
+  /* Lists and forms */
+  .field { display: grid; gap: 5px; font-size: 14px; }
+  .field > span { font-weight: 550; }
+  .field input, .field select { width: 100%; border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 9px 11px; }
+  .field textarea { width: 100%; border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 9px 11px; resize: vertical; }
+  .field input[aria-invalid="true"] { border-color: var(--stop); }
+  .form { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
+  .three { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .error { color: var(--stop); font-size: 14px; }
+  .btn:disabled { opacity: .55; cursor: default; }
+  .past { list-style: none; display: grid; }
+  .past li { display: flex; align-items: center; border-bottom: 1px solid var(--line); }
+  .past li:hover { background: var(--soft); }
+  .past .open { flex: 1; min-width: 0; border: 0; background: none; text-align: left; padding: 10px 4px; display: grid; gap: 1px; overflow-wrap: anywhere; }
+  .past form { flex: 1; display: flex; gap: 6px; padding: 9px 0; }
+  .past form input { flex: 1; min-width: 0; border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 7px 10px; }
+  .past .icon { opacity: 0; } .past li:hover .icon, .past li:focus-within .icon { opacity: 1; }
+  @media (hover: none) { .past .icon { opacity: 1; } }
+  .trouble { border: 1px solid var(--stop); border-radius: 12px; padding: 14px; display: grid; gap: 10px; }
+  .trouble h3 { color: var(--stop); }
+  .meter.off i { background: var(--muted); }
+  .toast { position: absolute; left: 12px; right: 12px; bottom: 14px; z-index: 2; display: flex; justify-content: space-between; gap: 12px; background: var(--ink); color: var(--panel); border-radius: 9px; padding: 10px 14px; font-size: 14px; box-shadow: var(--shadow); }
+  .toast button { border: 0; background: none; padding: 0; font-weight: 650; text-decoration: underline; }
+  .group { display: grid; gap: 12px; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
+  .choice { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; background: var(--soft); border-radius: 9px; padding: 3px; border: 0; margin: 0; }
+  .choice label { position: relative; text-align: center; padding: 6px; border-radius: 7px; cursor: pointer; font-size: 14px; }
+  .choice input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+  .choice label:has(:checked) { background: var(--panel); font-weight: 600; box-shadow: 0 1px 3px rgb(0 0 0 / .16); }
+  .choice label:has(:focus-visible) { outline: 2px solid var(--ink); }
+  .check { display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: center; font-size: 14px; }
+  .check input { width: 18px; height: 18px; accent-color: var(--ink); }
+
+  /* Notes under the stage */
+  .notes { display: grid; grid-template-columns: minmax(0, 1fr); gap: 48px; margin-top: 56px; }
+  .notes h2 { font-size: 24px; font-weight: 640; margin-bottom: 14px; }
+  .ideas-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 24px 36px; }
+  .ideas-list h3 { font-size: 16px; margin-bottom: 4px; }
+  .ideas-list p { color: var(--muted); max-width: 52ch; }
+  .scroll { overflow-x: auto; }
+  .map { width: 100%; min-width: 620px; border-collapse: collapse; }
+  .map th { text-align: left; font-weight: 600; } .map th, .map td { padding: 10px 14px 10px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .map td:last-child { color: var(--muted); }
+  .order { padding-left: 1.3em; display: grid; gap: 10px; max-width: 72ch; }
+  .order::marker, .order li::marker { font-weight: 600; }
+
+  @media (max-width: 900px) {
+    .wrap { padding: 28px 14px 56px; }
+    .stage { grid-template-columns: minmax(0, 1fr); height: 660px; max-width: 420px; margin: 0 auto; }
+    .page { display: none; }
+    .map { min-width: 0; } .map thead { display: none; } .map tr { display: block; padding: 10px 0; border-bottom: 1px solid var(--line); }
+    .map td { display: block; padding: 0; border: 0; } .map td:first-child { font-weight: 600; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<svg hidden>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></symbol>
+  <symbol id="i-pen" viewBox="0 0 24 24"><path d="M5 19h3.5L19 8.5 15.500 5 5 15.500zM13 7.500l3.500 3.500"/></symbol>
+  <symbol id="i-bin" viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></symbol>
+  <symbol id="i-page" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M4 9.5h16"/></symbol>
+</svg>
+
+<div class="wrap">
+  <header class="intro">
+    <h1>One panel, one task at a time</h1>
+    <p>You say what you need, watch it happen on the page, and get an answer. Everything else stays out of sight until you ask for it. Press Start in the panel below to try it.</p>
+  </header>
+
+  <div class="controls">
+    <div class="seg" id="scenes" role="group" aria-label="Jump to a screen"></div>
+    <button class="btn" id="theme" type="button">Switch theme</button>
+  </div>
+
+  <div class="stage">
+    <section class="page" id="page" aria-label="Example web page">
+      <header><b>Halden Office Supply</b><span>Desks &nbsp; Chairs &nbsp; Lighting</span></header>
+      <h2>Standing desks</h2>
+      <div class="filters">
+        <label>Delivery <select id="pg-ship"><option value="any">Any time</option><option value="week">Ships this week</option></select></label>
+        <label>Sort by <select id="pg-sort"><option value="name">Name</option><option value="price">Price, low to high</option></select></label>
+      </div>
+      <table class="desks" id="pg-list"><thead><tr><th>Desk</th><th>Top size</th><th>Ships</th><th class="num">Price</th></tr></thead><tbody id="pg-rows"></tbody></table>
+      <div class="quote"><label>Quantity <input id="pg-qty" value="1" inputmode="numeric"></label><label>Deliver to <input id="pg-place" class="place" value="Main office"></label><button type="button" id="pg-send">Request quote</button></div>
+      <div class="ring" id="ring" aria-hidden="true"></div>
+    </section>
+
+    <section class="panel" aria-label="Agent side panel">
+      <div class="bar">
+        <button class="icon" id="back" type="button" aria-label="Back to task" hidden><svg><use href="#i-back"/></svg></button>
+        <button class="title" id="title" type="button" title="Past tasks"><span id="title-text">New task</span><svg><use href="#i-down"/></svg></button>
+        <button class="icon" id="new" type="button" aria-label="New task" title="New task"><svg><use href="#i-plus"/></svg></button>
+        <button class="icon" id="gear" type="button" aria-label="Settings" title="Settings"><svg><use href="#i-gear"/></svg></button>
+      </div>
+      <div class="body" id="body" tabindex="-1"></div>
+      <div class="menu" id="menu" hidden>
+        <button type="button" data-add="invoice.pdf">Upload a file</button>
+        <button type="button" data-add="Tab: Supplier list">Include another open tab</button>
+        <button type="button" data-add="Selected text">Use the text I selected</button>
+        <button type="button" data-add="Screenshot">Paste or add an image</button>
+      </div>
+      <form class="composer" id="composer">
+        <div class="chips" id="chips"></div>
+        <textarea id="input" aria-label="Describe the task" placeholder="What should I do on this page?"></textarea>
+        <div class="foot">
+          <button class="chip" type="button" id="model" title="Change model">GPT-4o mini</button>
+          <button class="btn primary" type="submit" id="go">Start</button>
+        </div>
+      </form>
+      <div class="toast" id="toast" hidden></div>
+      <div class="visually" role="status" aria-live="polite" id="live" style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)"></div>
+    </section>
+  </div>
+  <p class="note">This is a prototype. The four suggestions play scripted examples, other requests replay the desk example, and nothing is sent anywhere. Point at a finished step to see where it happened on the page.</p>
+
+  <div class="notes">
+    <section>
+      <h2>What makes it simpler</h2>
+      <div class="ideas-list">
+        <div><h3>No tabs to choose between</h3><p>A task, its progress, its result and its log are one thing, so they live in one thread. Past tasks open from the title.</p></div>
+        <div><h3>Yellow always means the agent</h3><p>The step in progress and the spot it is touching on the page share one highlight. It is used for nothing else.</p></div>
+        <div><h3>Steps in plain words</h3><p>“Sort by price”, not “select el-42”. The technical log is one click away under the finished task.</p></div>
+        <div><h3>It stops before anything is sent</h3><p>Submitting a form shows exactly what will go out and waits for you. You can turn this off in settings.</p></div>
+        <div><h3>It asks instead of guessing</h3><p>When something is missing, the question appears in the task with likely answers. When something fails, the card says what to do, and the task continues from the same step.</p></div>
+        <div><h3>Setup is two fields</h3><p>Pick a provider and paste a key. The model is chosen for you, the connection is tested, and you can start.</p></div>
+        <div><h3>One speed choice, not a page of numbers</h3><p>Careful, Balanced or Fast sets step limits, page detail, batch size and thinking together. The numbers remain under Advanced.</p></div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Where everything lives</h2>
+      <div class="scroll"><table class="map">
+        <thead><tr><th>You want to</th><th>New place</th><th>What it needs</th></tr></thead>
+        <tbody>
+          <tr><td>Ask, summarize or run a task</td><td>The one box at the bottom</td><td>Layout only</td></tr>
+          <tr><td>Add a file, tab, selection or image</td><td>“Add” beside the page name</td><td>Layout only</td></tr>
+          <tr><td>See old conversations and runs</td><td>Task title at the top</td><td>Merge threads and run reports into one list</td></tr>
+          <tr><td>Check the action log, tokens or cost</td><td>The summary line under a finished task</td><td>Move the existing console and usage data</td></tr>
+          <tr><td>Follow several tabs at once</td><td>Progress rows inside the task</td><td>Restyle the existing worker list</td></tr>
+          <tr><td>Switch model or saved profile</td><td>Model name beside Start</td><td>Layout only</td></tr>
+          <tr><td>Add, test or remove a saved connection</td><td>Settings, first section</td><td>Layout only</td></tr>
+          <tr><td>Answer a question from the agent</td><td>Card inside the task</td><td>Ask the model for likely answers as well</td></tr>
+          <tr><td>Recover from a failed request</td><td>Card inside the task</td><td>New: continue a run from its last step</td></tr>
+          <tr><td>Rename, delete or search past tasks</td><td>Past tasks list</td><td>Move the existing functions</td></tr>
+          <tr><td>Export a result or the full log</td><td>Buttons under the result</td><td>Move the existing exports</td></tr>
+          <tr><td>Edit the start screen suggestions</td><td>Settings, under Advanced</td><td>Move the existing editor</td></tr>
+          <tr><td>See where a step happened</td><td>Point at the step</td><td>New: draw a highlight from the content script</td></tr>
+          <tr><td>Approve before sending</td><td>Card inside the task</td><td>New: pause the run before submit actions</td></tr>
+          <tr><td>Tune limits, caching, timeouts or Jev</td><td>Settings, under Advanced</td><td>New: speed presets that set these values</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <section>
+      <h2>Suggested build order</h2>
+      <ol class="order">
+        <li><b>Merge the views.</b> Replace the tabs with the single thread, title menu and finished-task summary. This is the largest gain and needs no agent changes.</li>
+        <li><b>Shorten setup and settings.</b> Add the two-field first run, speed presets, automatic saving and the Advanced section.</li>
+        <li><b>Rewrite step text.</b> Turn action names into sentences that use the label of the control on the page.</li>
+        <li><b>Add the page highlight and the send approval.</b> Both need work in the agent as well as the panel.</li>
+      </ol>
+    </section>
+  </div>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const root = document.documentElement;
+
+  // Example page
+  const DESKS = [
+    ["Alder 48", "48 × 24 in", "Tuesday", 389, true], ["Birch Duo", "55 × 28 in", "Wednesday", 412, true],
+    ["Corvid", "60 × 30 in", "Thursday", 455, true], ["Dune Pro", "60 × 30 in", "In 3 weeks", 529, false],
+    ["Ember", "48 × 24 in", "In 2 weeks", 349, false], ["Fjord L", "72 × 30 in", "Friday", 610, true],
+  ];
+  const table = (head, rows) => ({ head, rows });
+  const EXAMPLE = "Find the three cheapest desks that ship this week, then request a quote for two of the cheapest.";
+
+  // Scripted tasks. "at" is the spot on the example page that a step touches.
+  const TASKS = {
+    desks: {
+      name: "Cheapest desks this week", ask: EXAMPLE, sends: true,
+      steps: [
+        { text: "Read the page", at: "pg-list", time: 0.4 },
+        { text: "Show desks that ship this week", at: "pg-ship", time: 0.9, act: () => { $("pg-ship").value = "week"; } },
+        { text: "Sort by price, low to high", at: "pg-sort", time: 0.8, act: () => { $("pg-sort").value = "price"; } },
+        { text: "Compare the three cheapest", at: "pg-rows", time: 1.1 },
+        { text: "Set quantity to 2", at: "pg-qty", time: 0.5, act: () => { $("pg-qty").value = "2"; } },
+        { text: "Send the quote request", at: "pg-send", time: 0.7 },
+      ],
+      answer: () => `${state.sent ? "I requested a quote for two <b>Alder 48</b> desks." : "The quote request was <b>not sent</b>. The form is still filled in."} These are the three cheapest that ship this week:`,
+      table: () => table(["Desk", "Ships", "Price"], [["Alder 48", "Tuesday", "$389"], ["Birch Duo", "Wednesday", "$412"], ["Corvid", "Thursday", "$455"]]),
+      after: "Ember costs less at $349 but ships in 2 weeks.",
+    },
+    summary: {
+      name: "Summary of Standing desks", ask: "Summarize this page.",
+      steps: [{ text: "Read the page", at: "pg-list", time: 0.4 }, { text: "Write the summary", at: "pg-list", time: 1.3 }],
+      answer: () => "Halden Office Supply lists <b>six standing desks</b> from $349 to $610. Four ship this week and two take 2 to 3 weeks. You can request a quote at the bottom of the page.",
+      after: "The cheapest is Ember at $349. The largest is Fjord L, 72 inches wide.",
+    },
+    copy: {
+      name: "Desk table for a spreadsheet", ask: "Copy this table into a spreadsheet.",
+      steps: [{ text: "Read the page", at: "pg-list", time: 0.4 }, { text: "Collect six rows", at: "pg-rows", time: 0.6 }],
+      answer: () => "All <b>six desks</b> are ready. Save them as a CSV file to open in Excel or Google Sheets.",
+      table: () => table(["Desk", "Top size", "Ships", "Price"], DESKS.map((d) => [d[0], d[1], d[2], "$" + d[3]])),
+    },
+    suppliers: {
+      name: "Compare supplier prices", ask: "Compare desk prices at three suppliers.", steps: [],
+      answer: () => state.workers.every((w) => w.progress === 100) ? "<b>Tern &amp; Co</b> has the cheapest desk of the three suppliers." : "I stopped before every supplier was finished. This is what I found:",
+      table: () => table(["Supplier", "Cheapest desk", "Price"], state.workers.map((w) => w.progress === 100 ? [w.name, w.desk, w.price] : [w.name, "Stopped", "–"])),
+    },
+    lease: {
+      name: "Summary of the lease PDF", ask: "Summarize lease.pdf and list the dates I need to know.", past: true,
+      steps: [{ text: "Open lease.pdf", time: 0.3 }, { text: "Read 12 pages", time: 1.6 }],
+      answer: () => "The lease covers the <b>second floor for three years</b>. Rent rises by 3% each year, and repairs above $500 are the landlord’s.",
+      table: () => table(["What", "Date"], [["Lease starts", "March 1"], ["Notice to renew", "By November 30"], ["First rent increase", "March 1 next year"]]),
+    },
+    contacts: {
+      name: "Supplier contact list", ask: "Collect a phone number and email for each supplier.", past: true,
+      steps: ["Open the supplier list", "Open Halden Office Supply", "Copy the phone number and email", "Go back to the list", "Open Marlow Interiors", "Copy the phone number and email"].map((text) => ({ text, time: 0.7 })),
+      answer: () => "You stopped this task after <b>two suppliers</b>:",
+      table: () => table(["Supplier", "Phone"], [["Halden Office Supply", "555-0142"], ["Marlow Interiors", "555-0177"]]),
+    },
+  };
+  const PRESETS = {
+    Careful: { steps: 80, batch: 3, detail: 8000, thinking: true, about: "Careful reads more of each page and checks after every few actions." },
+    Balanced: { steps: 60, batch: 10, detail: 4000, thinking: true, about: "Balanced suits most sites." },
+    Fast: { steps: 40, batch: 10, detail: 2500, thinking: false, about: "Fast reads less of each page and skips the model’s thinking time." },
+  };
+  const PROVIDERS = {
+    "OpenAI": "GPT-4o mini", "Anthropic": "Claude Sonnet", "Google Gemini": "Gemini Flash", "Groq": "Llama 3.3 70B",
+    "Ollama or LM Studio (on this computer)": "Llama 3.2", "Other compatible service": "",
+  };
+  const SCENES = [["setup", "First run"], ["ready", "Ready"], ["working", "Working"], ["tabs", "Several tabs"], ["question", "Asks you"], ["confirm", "Needs approval"], ["problem", "Problem"], ["done", "Done"], ["past", "Past tasks"], ["settings", "Settings"]];
+  const OVERLAYS = ["past", "settings", "connection"];
+
+  const state = {
+    scene: "ready", previous: "ready", task: TASKS.desks, ask: EXAMPLE, step: 0, extras: [], sent: true, place: "Main office",
+    workers: [], search: "", renaming: -1, checking: false, provider: "OpenAI", draft: null,
+    connections: [{ name: "OpenAI", model: "GPT-4o mini" }, { name: "Office gateway", model: "Qwen 3.6" }], connection: 0,
+    past: [
+      { day: "Today", name: "Three cheapest desks this week", note: "Finished, 6 steps", task: "desks" },
+      { day: "Today", name: "Quote request for two desks", note: "Waiting for you", task: "desks", waiting: true },
+      { day: "Yesterday", name: "Summary of the lease PDF", note: "Finished, 2 steps", task: "lease" },
+      { day: "Yesterday", name: "Supplier contact list", note: "Stopped by you, 6 steps", task: "contacts" },
+    ],
+    settings: {
+      speed: "Balanced", steps: 60, batch: 10, detail: 4000, thinking: true, tabs: 3, timeout: 60, caching: "Automatic", summaryModel: "", jevKey: "", jev: "Off",
+      priceIn: "", priceCached: "", priceOut: "", approve: true, highlight: true, keep: true,
+      ideas: [EXAMPLE, "Summarize this page.", "Copy this table into a spreadsheet.", "Compare desk prices at three suppliers."],
+    },
+  };
+  let timer, toastTimer;
+
+  function drawRows() {
+    let rows = DESKS.filter((d) => $("pg-ship").value === "any" || d[4]);
+    if ($("pg-sort").value === "price") rows = [...rows].sort((a, b) => a[3] - b[3]);
+    $("pg-rows").innerHTML = rows.map((d) => `<tr><td>${d[0]}</td><td>${d[1]}</td><td>${d[2]}</td><td class="num">$${d[3]}</td></tr>`).join("");
+  }
+  function setPage(count) {
+    $("pg-ship").value = "any"; $("pg-sort").value = "name"; $("pg-qty").value = "1"; $("pg-place").value = state.place;
+    state.task.steps.slice(0, count).forEach((s) => s.act?.());
+    drawRows();
+  }
+  function mark(id) {
+    const ring = $("ring"), el = state.settings.highlight && id && $(id);
+    if (!el || !el.getClientRects().length) { ring.classList.remove("on"); return; }
+    const r = el.getBoundingClientRect(), p = $("page").getBoundingClientRect();
+    Object.assign(ring.style, { left: r.left - p.left - 7 + "px", top: r.top - p.top - 7 + "px", width: r.width + 14 + "px", height: r.height + 14 + "px" });
+    ring.classList.add("on");
+  }
+  const activeTarget = () => ({ working: state.task.steps[state.step]?.at, confirm: "pg-send", question: "pg-place" })[state.scene];
+  function toast(text, undo) {
+    clearTimeout(toastTimer);
+    $("toast").innerHTML = `<span>${esc(text)}</span>${undo ? '<button type="button">Undo</button>' : ""}`;
+    $("toast").hidden = false; $("live").textContent = text;
+    if (undo) $("toast").querySelector("button").onclick = () => { undo(); $("toast").hidden = true; };
+    toastTimer = setTimeout(() => { $("toast").hidden = true; }, 5000);
+  }
+
+  // Pieces
+  const ask = () => `<p class="ask">${esc(state.ask)}</p>`;
+  const stepList = (done, doing) => `<ol class="steps">${state.task.steps.slice(0, doing ? done + 1 : done).map((s, i) =>
+    `<li class="${i < done ? "did" : "doing"}"><button type="button" ${s.at ? `data-at="${s.at}"` : ""}><span class="dot"></span><span>${s.text}</span><time>${i < done ? s.time.toFixed(1) + "s" : "now"}</time></button></li>`).join("")}</ol>`;
+  const dataTable = ({ head, rows }) => `<table><thead><tr>${head.map((h) => `<th class="${h === "Price" ? "num" : ""}">${h}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c, i) => `<td class="${head[i] === "Price" ? "num" : ""}">${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+  const options = (list, chosen) => list.map((o) => `<option ${o === chosen ? "selected" : ""}>${esc(o)}</option>`).join("");
+  const number = (label, key) => `<label class="field"><span>${label}</span><input type="number" min="1" data-set="${key}" value="${state.settings[key]}"></label>`;
+  const check = (label, key) => `<label class="check"><span>${label}</span><input type="checkbox" data-set="${key}" ${state.settings[key] ? "checked" : ""}></label>`;
+  const choice = (label, key, list, chosen) => `<fieldset class="choice" aria-label="${label}">${list.map((o) => `<label><input type="radio" name="${key}" value="${o}" data-set="${key}" ${o === chosen ? "checked" : ""}>${o}</label>`).join("")}</fieldset>`;
+  const doneSteps = () => state.task.sends && !state.sent ? 5 : state.task.steps.length;
+
+  function connectionForm() {
+    const local = state.provider.startsWith("Ollama"), other = state.provider.startsWith("Other"), busy = state.checking ? "disabled" : "";
+    return `<form id="connect" class="form" novalidate>
+      <label class="field"><span>Provider</span><select id="c-provider" ${busy}>${options(Object.keys(PROVIDERS), state.provider)}</select></label>
+      ${local || other ? `<label class="field"><span>Address</span><input id="c-url" ${busy} value="${local ? "http://localhost:11434/v1" : ""}" placeholder="https://…/v1"></label>` : ""}
+      ${other ? `<label class="field"><span>Model name</span><input id="c-model" ${busy} placeholder="As your service names it"></label>` : ""}
+      ${local ? "" : `<label class="field"><span>API key</span><input id="c-key" type="password" autocomplete="off" ${busy} placeholder="Paste your key"></label>`}
+      <p class="error" id="c-error" role="alert" hidden></p>
+      <button class="btn primary wide" type="submit" ${busy}>${state.checking ? "Checking the connection…" : "Connect"}</button>
+      <p class="quiet">${local ? "Nothing leaves this computer." : "The key is saved in this browser and is sent only to the provider you choose."}</p></form>`;
+  }
+
+  function pastList() {
+    const found = state.past.map((p, i) => ({ ...p, i })).filter((p) => p.name.toLowerCase().includes(state.search.trim().toLowerCase()));
+    if (!found.length) return `<p class="quiet">${state.past.length ? "No task matches your search." : "Finished tasks will appear here."}</p>`;
+    return ["Today", "Yesterday"].map((day) => {
+      const items = found.filter((p) => p.day === day);
+      return items.length ? `<div><h3>${day}</h3><ul class="past">${items.map((p) => `<li>${p.i === state.renaming
+        ? `<form data-rename="${p.i}"><input aria-label="Task name" value="${esc(p.name)}"><button class="btn" type="submit">Save</button></form>`
+        : `<button type="button" class="open" data-open="${p.i}"><b>${esc(p.name)}</b><span class="quiet">${p.note}</span></button>
+           <button type="button" class="icon" data-edit="${p.i}" aria-label="Rename ${esc(p.name)}" title="Rename"><svg><use href="#i-pen"/></svg></button>
+           <button type="button" class="icon" data-delete="${p.i}" aria-label="Delete ${esc(p.name)}" title="Delete"><svg><use href="#i-bin"/></svg></button>`}</li>`).join("")}</ul></div>` : "";
+    }).join("");
+  }
+
+  const VIEWS = {
+    setup: () => `<div><h2>Connect your AI model</h2><p class="quiet">Pick a provider and paste its key. You can add more later.</p></div>${connectionForm()}`,
+    connection: () => connectionForm(),
+    ready: () => `
+      <div><h2>What do you need done?</h2>${state.settings.ideas.length ? '<p class="quiet">On this page you could try:</p>' : ""}</div>
+      <ul class="ideas">${state.settings.ideas.map((t) => `<li><button type="button" data-fill="${esc(t)}">${esc(t)}</button></li>`).join("")}</ul>`,
+    working: () => `${ask()}
+      <div class="now"><b>${state.task.steps[state.step].text}</b><span class="quiet">Step ${state.step + 1}. You can keep browsing in other tabs.</span></div>
+      ${stepList(state.step, true)}`,
+    tabs: () => {
+      const finished = state.workers.filter((w) => w.progress === 100).length, stopped = state.workers.filter((w) => w.stopped).length;
+      return `${ask()}
+      <div class="now"><b>Checking three suppliers</b><span class="quiet">${finished} finished, ${3 - finished - stopped} in progress${stopped ? `, ${stopped} stopped` : ""}</span></div>
+      <ul class="tabs">${state.workers.map((w, i) => `<li><div class="top"><b>${esc(w.name)}</b>${w.progress < 100 && !w.stopped ? `<button class="chip" type="button" data-halt="${i}" aria-label="Stop ${esc(w.name)}">Stop</button>` : ""}</div><div class="meter ${w.progress === 100 ? "full" : w.stopped ? "off" : ""}"><i style="width:${w.progress}%"></i></div><span class="quiet">${w.stopped ? "Stopped by you" : w.progress === 100 ? w.found : w.progress < 40 ? "Opening the catalog" : "Reading prices"}</span></li>`).join("")}</ul>`;
+    },
+    stopped: () => `${ask()}${stepList(state.step, false)}
+      <div class="now"><b>Stopped</b><span class="quiet">Nothing was sent. The page is as the agent left it.</span></div>
+      <div class="row"><button class="btn primary" type="button" data-resume>Continue</button><button class="btn" type="button" data-again>Start over</button></div>`,
+    question: () => `${ask()}${stepList(4, false)}
+      <div class="decide"><h3>Where should the desks be delivered?</h3><p class="quiet">The quote form needs an address, and your task doesn’t name one.</p>
+        <div class="row"><button class="btn" type="button" data-place="Main office">Main office</button><button class="btn" type="button" data-place="Warehouse">Warehouse</button></div></div>`,
+    confirm: () => `${ask()}${stepList(5, false)}
+      <div class="decide"><h3>Send this quote request?</h3>
+        <dl class="facts"><dt>To</dt><dd>Halden Office Supply</dd><dt>Item</dt><dd>Alder 48</dd><dt>Quantity</dt><dd>2</dd><dt>Deliver to</dt><dd>${esc(state.place)}</dd><dt>Price</dt><dd>$389 each, $778 total</dd></dl>
+        <div class="row"><button class="btn primary" type="button" data-send="yes">Send request</button><button class="btn" type="button" data-send="no">Don’t send</button></div></div>`,
+    problem: () => `${ask()}${stepList(state.step, false)}
+      <div class="trouble"><h3>${esc(state.connections[state.connection].name)} didn’t accept your key</h3><p class="quiet">It may have expired or been replaced. Your task is paused after step ${state.step}, and nothing was lost.</p>
+        <div class="row"><button class="btn primary" type="button" data-goto="connection">Enter a new key</button><button class="btn" type="button" data-resume>Try again</button></div>
+        <details><summary>Technical details</summary><p class="quiet">HTTP 401 from the model provider: invalid API key.</p></details></div>`,
+    done: () => {
+      const t = state.task, count = doneSteps(), seconds = t.steps.slice(0, count).reduce((sum, s) => sum + s.time, 0);
+      return `${ask()}
+      <div class="answer"><p>${t.answer()}</p>${t.table ? dataTable(t.table()) : ""}${t.after ? `<p class="quiet">${t.after}</p>` : ""}
+        <div class="row"><button class="btn" type="button" data-copy>Copy</button>${t.table ? '<button class="btn" type="button" data-csv>Save as CSV</button>' : ""}${t.past ? "" : '<button class="btn" type="button" data-again>Run again</button>'}</div>
+        <details><summary>${count ? `${count} steps, ${seconds.toFixed(1)} seconds` : "3 tabs, 5.2 seconds"}, less than 1 cent</summary>${stepList(count, false)}
+          <dl class="facts"><dt>Model</dt><dd>${esc(state.connections[state.connection].model)}</dd><dt>Tokens</dt><dd>9,840 in, 612 out</dd><dt>From cache</dt><dd>71%</dd><dt>Model wait</dt><dd>0.9 seconds on average</dd></dl>
+          <div class="row"><button class="btn" type="button" data-log>Save full log</button></div></details></div>`;
+    },
+    past: () => `<label class="field"><span>Search past tasks</span><input id="p-search" type="search" value="${esc(state.search)}" placeholder="Desk, lease, supplier…"></label><div id="p-list" class="form">${pastList()}</div>`,
+    settings: () => {
+      const s = state.settings, on = state.connections[state.connection];
+      return `
+      <div class="group"><h3>Model</h3>
+        <label class="field"><span>Saved connection</span><select id="s-connection">${state.connections.map((c, i) => `<option value="${i}" ${i === state.connection ? "selected" : ""}>${esc(c.name)}, ${esc(c.model)}</option>`).join("")}</select></label>
+        <div class="row"><button class="btn" type="button" data-goto="connection">Add</button><button class="btn" type="button" data-remove ${state.connections.length < 2 ? "disabled" : ""}>Remove</button><button class="btn" type="button" data-test>Test</button></div></div>
+      <div class="group"><h3>Speed</h3>${choice("Speed", "speed", Object.keys(PRESETS), s.speed)}
+        <p class="quiet" id="s-about">${PRESETS[s.speed]?.about || "You changed the limits under Advanced. Pick a speed to reset them."}</p></div>
+      <div class="group">${check("Ask me before sending forms", "approve")}${check("Highlight what the agent touches", "highlight")}${check("Keep past tasks on this computer", "keep")}</div>
+      <div class="group"><h3>Appearance</h3>${choice("Appearance", "theme", ["Light", "Dark"], root.dataset.theme === "dark" ? "Dark" : "Light")}</div>
+      <details id="s-advanced" ${state.advanced ? "open" : ""}><summary>Advanced</summary><div class="form">
+        ${number("Most steps per task", "steps")}${number("Actions per response", "batch")}${number("Page detail (tokens)", "detail")}${number("Tabs at the same time", "tabs")}${number("Request timeout (seconds)", "timeout")}
+        ${check("Let the model think first", "thinking")}
+        <label class="field"><span>Reuse of repeated text (prompt caching)</span><select data-set="caching">${options(["Automatic", "Always", "Never"], s.caching)}</select></label>
+        <label class="field"><span>Model for summaries</span><input data-set="summaryModel" value="${esc(s.summaryModel)}" placeholder="Same as ${esc(on.model)}"></label>
+        <div class="field"><span>Price per million tokens, for cost estimates</span><div class="three"><input data-set="priceIn" value="${esc(s.priceIn)}" placeholder="Input" aria-label="Input price"><input data-set="priceCached" value="${esc(s.priceCached)}" placeholder="Cached" aria-label="Cached input price"><input data-set="priceOut" value="${esc(s.priceOut)}" placeholder="Output" aria-label="Output price"></div></div>
+        <label class="field"><span>Jev, for faster simple clicks</span><select data-set="jev">${options(["Off", "Compare only", "On"], s.jev)}</select></label>
+        ${s.jev === "Off" ? "" : `<label class="field"><span>Jev key</span><input type="password" autocomplete="off" data-set="jevKey" value="${esc(s.jevKey)}" placeholder="Paste your Jev key"></label>`}
+        <label class="field"><span>Suggestions on the start screen, one per line</span><textarea id="s-ideas" rows="5">${esc(s.ideas.join("\n"))}</textarea></label></div></details>
+      <p class="quiet">Changes save as you make them.</p>`;
+    },
+  };
+  const TITLES = { past: "Past tasks", settings: "Settings", connection: "Connection", setup: "Welcome", ready: "New task" };
+
+  function render(focus) {
+    const s = state.scene, overlay = OVERLAYS.includes(s), busy = s === "working" || s === "tabs";
+    $("body").innerHTML = VIEWS[s]();
+    $("title-text").textContent = TITLES[s] || state.task.name;
+    $("back").hidden = !overlay; $("new").hidden = $("gear").hidden = overlay || s === "setup";
+    $("title").disabled = overlay || s === "setup"; $("title").querySelector("svg").style.display = $("title").disabled ? "none" : "";
+    $("composer").hidden = overlay || ["setup", "confirm", "problem"].includes(s);
+    $("input").hidden = $("chips").hidden = busy;
+    $("input").placeholder = s === "question" ? "Or type another address" : s === "done" || s === "stopped" ? "Ask for a change or a next step" : "What should I do on this page?";
+    $("go").textContent = busy ? "Stop" : s === "question" ? "Answer" : "Start"; $("go").className = busy ? "btn stop" : "btn primary";
+    $("model").textContent = state.connections[state.connection].model;
+    $("chips").innerHTML = s === "question" ? "" : `<span class="chip"><svg><use href="#i-page"/></svg>This page</span>${state.extras.map((x, i) => `<button class="chip" type="button" data-drop="${i}" aria-label="Remove ${esc(x)}">${esc(x)} ×</button>`).join("")}<button class="chip" type="button" id="add" aria-expanded="false"><svg><use href="#i-plus"/></svg>Add</button>`;
+    $("menu").hidden = true;
+    document.querySelectorAll("#scenes button").forEach((b) => b.setAttribute("aria-pressed", b.dataset.scene === s));
+    mark(activeTarget());
+    if (focus) $("body").focus({ preventScroll: true });
+    if (["working", "confirm", "question", "problem"].includes(s)) $("body").scrollTop = $("body").scrollHeight; else if (focus) $("body").scrollTop = 0;
+  }
+
+  // Moving between screens
+  function setTask(id, text) { state.task = TASKS[id]; state.ask = text || state.task.ask; }
+  function go(scene, focus) {
+    clearTimeout(timer);
+    if (OVERLAYS.includes(scene) && !OVERLAYS.includes(state.scene)) state.previous = state.scene;
+    state.scene = scene; state.renaming = -1;
+    if (scene === "ready") { state.extras = []; $("input").value = state.settings.ideas[0] || ""; state.place = "Main office"; setPage(0); }
+    if (scene === "setup") setPage(0);
+    if (scene === "tabs") { startWorkers(); setPage(0); }
+    if (scene === "working") { state.step = 0; setPage(0); }
+    if (scene === "question") { state.step = 4; setPage(4); $("pg-place").value = ""; }
+    if (scene === "problem") { state.step = 3; setPage(3); }
+    if (scene === "confirm" || scene === "done") setPage(scene === "done" ? doneSteps() : 5);
+    if (["done", "stopped", "question"].includes(scene)) $("input").value = "";
+    render(focus);
+    if (scene === "working") tick();
+    if (scene === "tabs") tickWorkers();
+  }
+  function run(text) {
+    const id = Object.keys(TASKS).find((key) => TASKS[key].ask === text && !TASKS[key].past) || (/summar/i.test(text) ? "summary" : "desks");
+    setTask(id, text); state.sent = true; go(id === "suppliers" ? "tabs" : "working", true);
+  }
+  function resume() { clearTimeout(timer); state.scene = "working"; render(true); tick(); }
+  function stop() {
+    $("live").textContent = "Stopped";
+    if (state.scene === "tabs") { state.workers.forEach((w) => { w.stopped = w.progress < 100; }); finish("Stopped by you, 3 tabs"); return; }
+    clearTimeout(timer); state.scene = "stopped"; $("input").value = ""; render(true);
+  }
+  function finish(note) {
+    if (state.settings.keep) state.past = [{ day: "Today", name: state.task.name, note, task: Object.keys(TASKS).find((k) => TASKS[k] === state.task), workers: state.workers, sent: state.sent }, ...state.past.filter((p) => p.name !== state.task.name)];
+    $("live").textContent = "Finished"; go("done", true);
+  }
+  function tick() {
+    const steps = state.task.steps;
+    $("live").textContent = steps[state.step].text;
+    timer = setTimeout(() => {
+      steps[state.step].act?.(); drawRows();
+      state.step += 1;
+      if (state.task.sends && state.step === 5 && state.settings.approve) { $("live").textContent = "Waiting for you: send this quote request?"; go("confirm"); return; }
+      if (state.step === steps.length) { finish(`Finished, ${steps.length} steps`); return; }
+      render(); tick();
+    }, 1300);
+  }
+  function startWorkers() {
+    state.workers = [["Halden Office Supply", "Found 6 desks", 100, "Ember", "$349"], ["Marlow Interiors", "Found 9 desks", 60, "Slate 50", "$365"], ["Tern & Co", "Found 5 desks", 25, "Lark", "$319"]]
+      .map(([name, found, progress, desk, price]) => ({ name, found, progress, desk, price, stopped: false }));
+  }
+  function tickWorkers() {
+    timer = setTimeout(() => {
+      state.workers.forEach((w, i) => { if (!w.stopped) w.progress = Math.min(100, w.progress + 8 + i * 3); });
+      if (state.workers.every((w) => w.stopped || w.progress === 100)) { finish(state.workers.some((w) => w.stopped) ? "Partly finished, 3 tabs" : "Finished, 3 tabs"); return; }
+      const halted = document.activeElement?.dataset?.halt; render(); if (halted) $("body").querySelector(`[data-halt="${halted}"]`)?.focus(); tickWorkers();
+    }, 900);
+  }
+  function answerQuestion(place) { state.place = place; $("pg-place").value = place; $("input").value = ""; resume(); }
+
+  // Files and clipboard
+  function save(name, text, type) {
+    const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000); toast(`Saved ${name}`);
+  }
+  const plain = (html) => { const d = document.createElement("div"); d.innerHTML = html; return d.textContent; };
+  function copyAnswer(button) {
+    const t = state.task.table?.(), text = [plain(state.task.answer()), ...(t ? [t.head, ...t.rows].map((r) => r.join("\t")) : [])].join("\n");
+    const done = () => { button.textContent = "Copied"; setTimeout(() => { button.textContent = "Copy"; }, 2000); };
+    const fallback = () => { const area = document.createElement("textarea"); area.value = text; document.body.append(area); area.select(); const ok = document.execCommand("copy"); area.remove(); ok ? done() : toast("The browser blocked copying"); };
+    navigator.clipboard ? navigator.clipboard.writeText(text).then(done, fallback) : fallback();
+  }
+
+  function connect() {
+    const value = (id) => $(id)?.value.trim(), problem = $("c-key") && !value("c-key") ? ["c-key", "Paste your API key first."] : $("c-url") && !/^https?:\/\/\S+/.test(value("c-url")) ? ["c-url", "Enter an address that starts with http:// or https://."] : $("c-model") && !value("c-model") ? ["c-model", "Enter the model name."] : null;
+    if (problem) { $("c-error").textContent = problem[1]; $("c-error").hidden = false; $(problem[0]).setAttribute("aria-invalid", "true"); $(problem[0]).focus(); return; }
+    const added = { name: state.provider.split(" or ")[0].replace("Other compatible service", "My service"), model: value("c-model") || PROVIDERS[state.provider] };
+    const from = state.scene; state.checking = true; render(); $("live").textContent = "Checking the connection";
+    timer = setTimeout(() => {
+      state.checking = false;
+      const known = state.connections.findIndex((c) => c.name === added.name);
+      if (known >= 0) state.connections[known] = added; else state.connections.push(added);
+      state.connection = known >= 0 ? known : state.connections.length - 1;
+      toast(`${added.name} is connected`);
+      if (from === "setup") go("ready", true); else if (state.previous === "problem") resume(); else go("settings", true);
+    }, 900);
+  }
+
+  // Events
+  $("scenes").innerHTML = SCENES.map(([id, label]) => `<button type="button" data-scene="${id}">${label}</button>`).join("");
+  $("scenes").addEventListener("click", (e) => { const id = e.target.dataset.scene; if (id) jump(id); });
+  function jump(id) { state.sent = true; state.checking = false; if (!OVERLAYS.includes(id)) setTask(id === "tabs" ? "suppliers" : "desks"); go(id); }
+  $("composer").addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (state.scene === "working" || state.scene === "tabs") { stop(); return; }
+    const text = $("input").value.trim();
+    if (!text) { $("input").focus(); return; }
+    state.scene === "question" ? answerQuestion(text) : run(text);
+  });
+  $("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("composer").requestSubmit(); } });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!$("menu").hidden) { closeMenu(); $("add").focus(); } else if (state.scene === "working" || state.scene === "tabs") stop(); else if (OVERLAYS.includes(state.scene)) $("back").click();
+  });
+  const closeMenu = () => { $("menu").hidden = true; $("add")?.setAttribute("aria-expanded", "false"); };
+  document.addEventListener("click", (e) => { if (!e.target.closest("#menu, #add")) closeMenu(); });
+  $("chips").addEventListener("click", (e) => {
+    const add = e.target.closest("#add"), drop = e.target.closest("[data-drop]");
+    if (add) { $("menu").hidden = !$("menu").hidden; add.setAttribute("aria-expanded", !$("menu").hidden); if (!$("menu").hidden) $("menu").querySelector("button").focus(); }
+    if (drop) { state.extras.splice(+drop.dataset.drop, 1); render(); $("add").focus(); }
+  });
+  $("menu").addEventListener("click", (e) => { const x = e.target.dataset.add; if (x) { if (!state.extras.includes(x)) state.extras.push(x); render(); $("input").focus(); } });
+  $("body").addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (e.target.id === "connect") connect();
+    if (e.target.dataset.rename) { const name = e.target.querySelector("input").value.trim(); if (name) state.past[+e.target.dataset.rename].name = name; state.renaming = -1; $("p-list").innerHTML = pastList(); }
+  });
+  $("body").addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return; const d = b.dataset;
+    if (d.goto) go(d.goto, true);
+    if (d.fill) { $("input").value = d.fill; $("input").focus(); }
+    if (d.place) answerQuestion(d.place);
+    if (d.send) { state.sent = d.send === "yes"; finish(state.sent ? "Finished, 6 steps" : "Not sent, 5 steps"); }
+    if ("again" in d) { state.sent = true; go(state.task === TASKS.suppliers ? "tabs" : "working", true); }
+    if ("resume" in d) resume();
+    if (d.halt) { state.workers[+d.halt].stopped = true; render(true); }
+    if ("copy" in d) copyAnswer(b);
+    if ("csv" in d) { const t = state.task.table(); save("result.csv", "\ufeff" + [t.head, ...t.rows].map((r) => r.map((c) => `"${c.replace(/"/g, '""')}"`).join(",")).join("\r\n"), "text/csv"); }
+    if ("log" in d) save("task-log.json", JSON.stringify({ task: state.ask, steps: state.task.steps.slice(0, doneSteps()).map(({ text, time }) => ({ step: text, seconds: time })) }, null, 2), "application/json");
+    if (d.open) { const p = state.past[+d.open]; setTask(p.task); state.sent = p.sent !== false; if (p.task === "suppliers") state.workers = p.workers; go(p.waiting ? "confirm" : "done", true); }
+    if (d.edit) { state.renaming = +d.edit; $("p-list").innerHTML = pastList(); $("p-list").querySelector("form input").select(); }
+    if (d.delete) { const i = +d.delete, [gone] = state.past.splice(i, 1); $("p-list").innerHTML = pastList(); $("p-search").focus(); toast("Task deleted", () => { state.past.splice(i, 0, gone); if (state.scene === "past") $("p-list").innerHTML = pastList(); }); }
+    if ("remove" in d) { const i = state.connection, [gone] = state.connections.splice(i, 1); state.connection = 0; render(); toast(`${gone.name} removed`, () => { state.connections.splice(i, 0, gone); state.connection = i; render(); }); }
+    if ("test" in d) { b.disabled = true; b.textContent = "Testing…"; setTimeout(() => { b.disabled = false; b.textContent = "Test"; toast(`${state.connections[state.connection].name} works`); }, 900); }
+  });
+  $("body").addEventListener("input", (e) => {
+    if (e.target.id === "p-search") { state.search = e.target.value; $("p-list").innerHTML = pastList(); }
+    if (e.target.id === "s-ideas") state.settings.ideas = e.target.value.split("\n").map((t) => t.trim()).filter(Boolean);
+  });
+  $("body").addEventListener("change", (e) => {
+    const el = e.target, key = el.dataset.set, s = state.settings;
+    if (el.id === "c-provider") { state.provider = el.value; render(); $("c-provider").focus(); }
+    if (el.id === "s-connection") { state.connection = +el.value; render(); $("s-connection").focus(); }
+    if (!key) return;
+    if (key === "theme") { root.dataset.theme = el.value.toLowerCase(); return; }
+    s[key] = el.type === "checkbox" ? el.checked : el.type === "number" ? Math.max(1, Math.round(+el.value) || s[key]) : el.value;
+    if (key === "speed") { const { about, ...limits } = PRESETS[s.speed]; Object.assign(s, limits); }
+    if (["steps", "batch", "detail", "thinking"].includes(key)) s.speed = Object.keys(PRESETS).find((name) => ["steps", "batch", "detail", "thinking"].every((k) => PRESETS[name][k] === s[k])) || "";
+    const top = $("body").scrollTop; render(); $("body").scrollTop = top;
+    (key === "speed" ? $("body").querySelector(`[data-set="speed"][value="${s.speed}"]`) : $("body").querySelector(`[data-set="${key}"]`))?.focus({ preventScroll: true });
+  });
+  $("body").addEventListener("toggle", (e) => { if (e.target.id === "s-advanced") state.advanced = e.target.open; }, true);
+  for (const [on, off] of [["mouseover", "mouseout"], ["focusin", "focusout"]]) {
+    $("body").addEventListener(on, (e) => { const b = e.target.closest("[data-at]"); if (b) mark(b.dataset.at); });
+    $("body").addEventListener(off, (e) => { if (e.target.closest("[data-at]")) mark(activeTarget()); });
+  }
+  $("title").addEventListener("click", () => { state.search = ""; go("past", true); });
+  $("gear").addEventListener("click", () => go("settings", true));
+  $("model").addEventListener("click", () => go("settings", true));
+  $("new").addEventListener("click", () => { setTask("desks"); go("ready"); $("input").focus(); });
+  $("back").addEventListener("click", () => {
+    clearTimeout(timer); state.checking = false;
+    if (state.scene === "connection" && state.previous !== "problem") { go("settings", true); return; }
+    if (state.previous === "working") { resume(); return; }
+    state.scene = state.previous; render(true);
+    if (state.scene === "tabs") tickWorkers();
+  });
+  $("pg-ship").addEventListener("change", drawRows); $("pg-sort").addEventListener("change", drawRows);
+  window.addEventListener("resize", () => mark(activeTarget()));
+
+  const params = new URLSearchParams(location.hash.slice(1));
+  root.dataset.theme = params.get("theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  $("theme").addEventListener("click", () => { root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark"; if (state.scene === "settings") render(); });
+  jump(VIEWS[params.get("scene")] ? params.get("scene") : "ready");
+})();
+</script>
+</body>
+</html>

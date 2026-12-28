@@ -1,9 +1,12 @@
 import {
   MODEL_TRANSPORT_HEARTBEAT_MS,
   MODEL_TRANSPORT_PORT_NAME,
+  readRetryHeaders,
   type BackgroundToModelTransportMessage,
+  type ModelTransportCancelRequest,
   type ModelTransportToBackgroundMessage,
 } from "../shared/modelTransport";
+import { readPdfPages } from "./pdfPages";
 
 const RECONNECT_DELAY_MS = 250;
 
@@ -43,6 +46,9 @@ export function connectModelTransport(): () => void {
     port.onMessage.addListener((message: BackgroundToModelTransportMessage) => {
       if (message.type === "MODEL_TRANSPORT_CANCEL") {
         controllers.get(message.requestId)?.abort();
+        // A stopped PDF read may never settle, so it is not left to the request to clean up.
+        controllers.delete(message.requestId);
+        updateHeartbeat();
         return;
       }
 
@@ -52,7 +58,7 @@ export function connectModelTransport(): () => void {
       controllers.set(message.requestId, controller);
       updateHeartbeat();
 
-      void performModelFetch(message, controller.signal, (chunk) => {
+      void performRequest(message, controller.signal, (chunk) => {
         if (!controller.signal.aborted) {
           postPortMessage(port, {
             type: "MODEL_TRANSPORT_STREAM_CHUNK",
@@ -61,13 +67,9 @@ export function connectModelTransport(): () => void {
           });
         }
       })
-        .then((response) => {
+        .then((result) => {
           if (!controller.signal.aborted) {
-            postPortMessage(port, {
-              type: "MODEL_TRANSPORT_RESULT",
-              requestId: message.requestId,
-              response,
-            });
+            postPortMessage(port, result);
           }
         })
         .catch((error: unknown) => {
@@ -117,6 +119,20 @@ export function connectModelTransport(): () => void {
   };
 }
 
+async function performRequest(
+  message: Exclude<BackgroundToModelTransportMessage, ModelTransportCancelRequest>,
+  signal: AbortSignal,
+  onChunk: (chunk: string) => void,
+): Promise<ModelTransportToBackgroundMessage> {
+  const { requestId } = message;
+  if (message.type === "MODEL_TRANSPORT_READ_PDF") {
+    const pdf = await readPdfPages(message, signal);
+    return { type: "MODEL_TRANSPORT_PDF_RESULT", requestId, pdf };
+  }
+  const response = await performModelFetch(message, signal, onChunk);
+  return { type: "MODEL_TRANSPORT_RESULT", requestId, response };
+}
+
 async function performModelFetch(
   message: Extract<BackgroundToModelTransportMessage, { type: "MODEL_TRANSPORT_FETCH" }>,
   signal: AbortSignal,
@@ -162,6 +178,7 @@ async function performModelFetch(
     status: response.status,
     statusText: response.statusText,
     responseText: await response.text(),
+    ...readRetryHeaders(response),
   };
 }
 

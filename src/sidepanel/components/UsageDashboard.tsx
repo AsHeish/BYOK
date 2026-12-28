@@ -12,7 +12,7 @@ export function UsageDashboard({ usage }: UsageDashboardProps) {
   return (
     <section className="panel usage-panel" aria-label="Token and cost dashboard">
       <div className="section-heading">
-        <h2>Token Console</h2>
+        <h2>Usage</h2>
         <span>{usage.requestCount}</span>
       </div>
 
@@ -105,7 +105,7 @@ function formatDuration(value: number | undefined): string {
 
 function formatCost(usage: AgentUsageSnapshot): string {
   if (!usage.costConfigured || typeof usage.estimatedCostUsd !== "number") {
-    return "Set rates";
+    return "Not set";
   }
 
   if (usage.estimatedCostUsd === 0) {

@@ -22,7 +22,8 @@ A minimal Manifest V3 Chrome/Edge side-panel extension that runs a bring-your-ow
 |   |-- content
 |   |   |-- actions.ts
 |   |   |-- domMap.ts
-|   |   `-- index.ts
+|   |   |-- index.ts
+|   |   `-- settlement.ts
 |   |-- sidepanel
 |   |   |-- App.tsx
 |   |   |-- components
@@ -32,6 +33,7 @@ A minimal Manifest V3 Chrome/Edge side-panel extension that runs a bring-your-ow
 |   |   |   |-- TaskRunner.tsx
 |   |   |   `-- UsageDashboard.tsx
 |   |   |-- main.tsx
+|   |   |-- pdfPages.ts
 |   |   `-- styles.css
 |   `-- shared
 |       |-- defaults.ts
@@ -83,19 +85,32 @@ The side-panel settings support:
 - `promptCacheMode`: `auto` selects cache hints by provider and model, `on` forces cache hints, and `off` disables them.
 - `disableThinking`: **Disable model thinking** below Model requests non-thinking generation. It is off by default, preserving the provider's normal behavior, and is saved with each AI profile.
 - Optional token pricing rates: input, cached input, and output USD per 1M tokens for the dashboard cost estimate.
+- `autonomous`: **Work autonomously** runs tasks without waiting for you, with the LLM planner, Jev Fast, and parallel tabs. Off by default. See [Autonomous Mode](#autonomous-mode).
+- `askBeforeSending`: **Ask me before sending forms** pauses the agent before it submits a form and shows the values it is about to send. On by default. See [Form Approval](#form-approval).
+- `highlightActions`: **Highlight what the agent touches** briefly outlines each control on the page as the agent uses it. On by default.
 - `saveRunHistory`: stores sanitized run reports locally; screenshots, uploaded files, form values, and API keys are never included in reports.
 - Named AI profiles: test the current connection, save new profiles, apply or update a selected profile, and delete profiles from Settings. Profiles can be exported and imported as versioned JSON. Exports include API keys in plaintext; imported name conflicts are retained as renamed copies such as `Work (imported)`. Profiles do not store Jev settings.
 
-The **Save** button is beside **Update** in the profile toolbar. With a matching profile selected, it offers **Save & Update** to persist the current settings and replace that profile's values, **Save Only** to leave the profile unchanged, or **Cancel**. Without a matching profile, Save persists settings directly.
+On first use, when no model is connected, the side panel opens a short setup instead of the chat. **Test and connect** checks the connection, saves the settings, and opens the chat.
 
-Each task carries the configuration currently shown in the side panel, including unsaved provider changes. The worker uses that snapshot for the entire run, including summaries and completion checks, instead of reloading a different saved provider. Save is still required to retain settings across reloads. Requests from an outdated side panel that omit the configuration are rejected; reload the extension and reopen its side panel after an upgrade.
+Settings changes are saved automatically after a short pause, and the header shows whether they are saved. **Save** persists them at once, returns to the chat, and also updates the selected profile. Settings preselects the profile whose provider, URL, and key match the current connection; when none clearly matches, no profile is selected and Save leaves all profiles unchanged. The profile can also be switched beside the message box.
+
+The **Speed** presets set four values together, which can still be changed separately under **Advanced**:
+
+| Preset   | Step limit | Actions per response | Observation tokens | Thinking         |
+| -------- | ---------- | -------------------- | ------------------ | ---------------- |
+| Careful  | 80         | 3                    | 8,000              | provider default |
+| Balanced | 60         | 10                   | 4,000              | provider default |
+| Quick    | 40         | 10                   | 2,500              | disabled         |
+
+Each task carries the configuration currently shown in the side panel, including unsaved provider changes. The worker uses that snapshot for the entire run, including summaries and completion checks, instead of reloading a different saved provider. Requests from an outdated side panel that omit the configuration are rejected; reload the extension and reopen its side panel after an upgrade.
 
 The extension uses `fetch` from the open side-panel document against `POST {apiBaseUrl}/responses` (OpenAI Responses JSON) or `POST {apiBaseUrl}/chat/completions` (OpenAI-compatible chat-completions JSON). Keeping model HTTP outside the Manifest V3 service worker avoids Chrome's 30-second service-worker fetch-response limit. No paid SDK is used.
-Each AI request uses the configured timeout. A timed-out step gets up to four attempts. Provider compatibility downgrades for rejected prompt-cache fields and JSON response-format fields use separate bounded retries, so earlier timeouts cannot consume a promised compatibility fallback. Authentication and other non-compatible HTTP failures are returned immediately. Chat shows the active timeout retry and next attempt number, while the action log retains every retry.
+Each AI request uses the configured timeout. A timed-out step gets up to four attempts. Provider compatibility downgrades for rejected prompt-cache fields and JSON response-format fields use separate bounded retries, so earlier timeouts cannot consume a promised compatibility fallback. Failed connections and HTTP 408, 409, 429 and 5xx responses get up to three retries, which follow the provider's `retry-after` and `x-should-retry` headers and otherwise back off from 0.5 seconds. A requested wait over 60 seconds, a spending-limit 429, authentication errors and other HTTP failures are returned immediately. A streamed answer is retried only while none of it has been shown. Chat shows the active timeout retry and next attempt number, while the action log retains every retry.
 
 ## Model Thinking
 
-Enable **Settings > Disable model thinking**, then use **Test Connection** with the current configuration. **Save** retains the setting; **Save & Update** also updates the selected profile. The option applies to all LLM requests: chat, browser planning, summaries, completion checks, connection tests, and Jev Fast's field-text helper. Jev requests are unchanged.
+Enable **Settings > Advanced > Disable model thinking**, then use **Test Connection** with the current configuration. **Save** also updates the selected profile. The option applies to all LLM requests: chat, browser planning, summaries, completion checks, connection tests, and Jev Fast's field-text helper. Jev requests are unchanged.
 
 The request parameter depends on the endpoint:
 
@@ -111,21 +126,23 @@ When an endpoint rejects the parameter, the error is returned; the extension doe
 
 ## Jev Actions
 
-Enter a TypeSafe API key under **Settings > Jev actions**. Entering a key selects **Fast**; clearing it turns Jev off. **Off**, **Shadow**, and **Fast** remain available while a key is present. Without a key, Jev is never called and only the LLM runs. An LLM API key and model are always required.
+Enter a TypeSafe API key under **Settings > Advanced > Jev actions**. Entering a key selects **Fast**; clearing it turns Jev off. **Off**, **Shadow**, and **Fast** remain available while a key is present. Without a key, Jev is never called and only the LLM runs. An LLM API key and model are always required.
 
 Jev settings are global. **Save** retains them, and they stay unchanged when you switch provider or apply, save, or update AI profiles. Profile exports do not include the TypeSafe key. Earlier Jev Only settings load as Fast when a key exists, and the retired `Jev Only (default)` profile is no longer shown.
 
 Jev chooses one operation plus compatible targets in a single TypeSafe request. Supported operations are observed link/button/checkbox clicks, empty-field fills, native dropdown selection, scrolling, short waits, completion, and fallback. For fills, put an exact value in double quotes, for example: `Search for "typescript" and open the first result`. Code supplies that exact value without an LLM helper call; Jev selects its field and value index. Existing field values are preserved. Summaries, uploads, screenshots, and narrative research answers go to the LLM planner.
 
-The controller operates on its starting owned tab. Observed links can leave the original site. There are no keyword-based bans on submit, transaction, account, or sensitive-looking controls, and a model's high-risk label does not itself stop execution. HTTP(S) URLs are not rejected because their paths or query parameters contain words such as delete or token. File inputs still use the explicit staged-upload workflow. Browser protocol, permission, disabled/read-only, and stale-target constraints remain.
+The controller works in the active owned tab. When a click opens a new tab that joins the agent tab group, Jev continues there; if it cannot read that page, the LLM takes over. Observed links can leave the original site. There are no keyword-based bans on submit, transaction, account, or sensitive-looking controls, and a model's high-risk label does not itself stop execution. HTTP(S) URLs are not rejected because their paths or query parameters contain words such as delete or token. File inputs still use the explicit staged-upload workflow. Browser protocol, permission, disabled/read-only, and stale-target constraints remain.
 
-CAUTION: Removing these policy refusals allows task instructions to cause form submissions and state-changing actions. Review the task and use Stop when needed. Redaction of detected secret values remains independent of permission to interact with a control.
+CAUTION: Removing these policy refusals allows task instructions to cause form submissions and state-changing actions. Form approval, which is on by default and turned off by **Work autonomously**, asks before forms are submitted; other state-changing clicks are not covered. Review the task and use Stop when needed. Redaction of detected secret values remains independent of permission to interact with a control.
 
-There is no numeric navigation cap. Repeated unchanged action/target states and prolonged unproductive waits hand control to the LLM planner; different actions, focus changes, and scroll progress are distinct. Suspected stalls get a short re-observation window for delayed updates. Stop aborts active model/helper requests. Unlimited overall steps can continue to incur costs until completion or Stop.
+There is no numeric navigation cap. Repeated unchanged action/target states and prolonged unproductive waits hand control to the LLM planner; different actions, focus changes, and scroll progress are distinct. Before Jev repeats an action on an unchanged page, the page gets up to 0.8 seconds to react, so a slow result is not clicked twice. After an action Jev can also choose to wait. More than 15 runs of the same action on one URL, or 20 waits, hand control to the LLM even if the page keeps changing. Stop aborts active model/helper requests. Unlimited overall steps can continue to incur costs until completion or Stop.
+
+Actions need a confidence of at least 0.95. Scrolling, waiting, and following ordinary links need 0.8, because they can be undone. Buttons, script links, and links that look like sign-out, payment, or account changes keep 0.95.
 
 Completion requires both `operation=done` and a separate `completion=verified` answer at confidence >= 0.95, followed by a fresh semantic observation and evidence-ledger checks. This is model-backed verification, not an independent guarantee of task correctness. Use deterministic outcome checks for critical workflows and benchmark tasks.
 
-The client validates the operation first, then every answer required by that operation. Invalid unused speculative answers are ignored and identified in Console rather than forcing LLM fallback; a `done` decision still requires a valid completion answer. Probabilities must match the offered options, remain finite in [0, 1], and select a highest-probability option. Totals within 0.02 of 1 are normalized to tolerate small rounding differences; larger errors are rejected with the question name and failure reason, without logging page content.
+The client validates the operation first, then every answer required by that operation. Invalid unused speculative answers are ignored and identified in the activity log rather than forcing LLM fallback; a `done` decision still requires a valid completion answer. Probabilities must match the offered options, remain finite in [0, 1], and select a highest-probability option. Totals within 0.02 of 1 are normalized to tolerate small rounding differences; larger errors are rejected with the question name and failure reason, without logging page content.
 
 For native radio/checkbox clicks, an explicitly associated label is a valid click surface even when it covers the native input. Styled controls can use their visible label when the input is transparent. Unrelated overlays or another option's label remain blocked, and single-use action guards still prevent replay.
 
@@ -139,21 +156,21 @@ Configure the LLM provider as usual and add a TypeSafe key. Fast permits field-t
 
 After one successful LLM recovery batch, the runtime completes the normal interaction wait and takes a fresh observation. If the page changed and no document, screenshot, or staged upload still needs the LLM, it logs **Returning control to Jev** and lets Jev continue. The resumed Jev call receives prior Jev actions and the completed LLM recovery batch; it does not restart the task or clear the evidence ledger. This supports flows such as LLM answer selection plus Continue, then Jev on the next quiz question.
 
-To avoid repeated handoffs, two consecutive returns to Jev that execute no browser actions leave the LLM in control for the rest of the task. A return in which Jev executes an action resets that counter. Jev API/validation failures, text-helper failures, and staged uploads keep the LLM in control without automatic Jev retries. Failed or unchanged LLM batches do not trigger a return. Stop, `ask_user`, and completed tasks never restart Jev. Shadow behavior is unchanged. These handoff limits do not add a total navigation cap to Jev.
+To avoid repeated handoffs, two consecutive returns to Jev that execute no browser actions leave the LLM in control for the rest of the task. A return in which Jev executes an action resets that counter. Timeouts, HTTP 429, and HTTP 5xx count as such a return, so one temporary error does not turn Jev off. Other API or validation failures, text-helper failures, and staged uploads keep the LLM in control for the rest of the task. A task continued with **Continue from this page** starts with one LLM step, after which Jev can take over again. Failed or unchanged LLM batches do not trigger a return. Stop, `ask_user`, and completed tasks never restart Jev. Shadow behavior is unchanged. These handoff limits do not add a total navigation cap to Jev.
 
 Field text uses one request with a 10-second deadline and a 1,024-token output limit. Only a JSON object containing exactly one nonempty `text` string of at most 2,000 characters is accepted; no action output is executable. The helper must not invent personal data or missing values. Its output is reused across a stale retry only when the full helper context, target fingerprint, and recent history are identical. Every generated fill is checked by the content-side guard after generation and before mutation. Helper usage appears separately from Jev decisions, and its tokens/cost are included in the normal LLM totals.
 
-Only content-confirmed `notExecuted` refusals can retry, at most twice. An ambiguous mutation outcome stops instead of repeating the action or handing it to another model. Fast can hand over when no mutation is in doubt.
+Only content-confirmed `notExecuted` refusals can retry, at most twice; then the LLM takes over. Declining to send a form ends the task. A click that unloads the page before it can answer counts as done when a new document or URL is there. Any other ambiguous mutation outcome stops instead of repeating the action or handing it to another model. Fast can hand over when no mutation is in doubt.
 
 ## Jev Safety, Data And Timing
 
-Requests use `POST https://api.typesafe.ai/v1/systemone`, pinned to `jev-1.13.0`, with a two-second deadline and no automatic HTTP retries. The task, URL/title, up to 6,000 characters of page text, up to 80 eligible control descriptions, ordinary field values, and recent action history are sent. Detected password/credential/OTP/payment values are redacted, but detection is not universal: avoid sensitive page content. Screenshots are not part of the Jev loop. Keys stay in extension-owned storage/transport; profile exports do not include the TypeSafe key.
+Requests use `POST https://api.typesafe.ai/v1/systemone`, pinned to `jev-1.16.0`, with a four-second deadline and no automatic HTTP retries. The task, URL/title, up to 6,000 characters of page text, up to 80 eligible control descriptions, ordinary field values, and recent action history are sent. Detected password/credential/OTP/payment values are redacted, but detection is not universal: avoid sensitive page content. Screenshots are not part of the Jev loop. Keys stay in extension-owned storage/transport; profile exports do not include the TypeSafe key.
 
 Each action has a single-use guard bound to the document, URL, form-state fingerprint, and selected target fingerprints. The content executor checks identity, visibility, disabled/read-only state, current geometry, and occlusion. A verified offscreen target is scrolled into view before execution; stale targets are never replaced heuristically. Missing IDs return a recoverable explanation to the planner instead of a misleading sensitive-action refusal.
 
-Guarded interactions wait for two animation frames, capped at 80 ms; autocomplete fills wait for visible options, capped at 200 ms. The resulting atomic observation is reused for the next Jev decision, avoiding the LLM loop's extra 800 ms settlement wait. These waits are not completion guarantees. Navigation retains Chrome tab-completion handling, and explicit waits remain available for delayed page state.
+Guarded interactions wait for two animation frames, capped at 80 ms; autocomplete fills wait for visible options, capped at 200 ms. The resulting atomic observation is reused for the next Jev decision, avoiding the LLM loop's extra settlement wait. These waits are not completion guarantees. After a click, Jev also waits up to 5 seconds while the tab is loading, so it never judges the page it is leaving. Navigation retains Chrome tab-completion handling, and explicit waits remain available for delayed page state.
 
-Console shows Jev request latency, Fast/Shadow counts, fallbacks, helper calls, tokens/cost, and a latest-decision inspector with each head's confidence and top alternatives. Logs retain per-step decisions without storing field values in the inspector. Counters and the latest inspector state survive run-history reloads. Jev cost estimates use $0.042 per million reported input tokens with free output tokens, per [TypeSafe documentation](https://docs.typesafe.ai/models), September 22, 2026. Missing usage can undercount charges.
+The activity log shows Jev request latency, Fast/Shadow counts, fallbacks, helper calls, tokens/cost, and a latest-decision inspector with each head's confidence and top alternatives. Logs retain per-step decisions without storing field values in the inspector. Counters and the latest inspector state survive run-history reloads. Jev cost estimates use $0.042 per million reported input tokens with free output tokens, per [TypeSafe documentation](https://docs.typesafe.ai/models), September 22, 2026. Missing usage can undercount charges.
 
 Compare the same tasks in Off/Fast with the same providers: record full turn duration, median/p95 latency, actual outcome success, model calls, failures, and combined cost. Shadow is for decision evaluation, not speed. Automated tests use mocks; no live Jev speed claim or universal outcome verifier is implied. Research prose and specialized repository ranking remain LLM tasks, not a Jev-only research product.
 
@@ -178,13 +195,13 @@ The dynamic observation also begins with a compact page-state summary: viewport 
 
 ## Uploads, Downloads, and Summaries
 
-The Chat composer includes a **File Dock** where the user can stage one local file. The agent can only upload that staged file with `upload_file`; it cannot browse arbitrary local paths or silently choose files.
+In the chat, **+ > Files and images** stages local files. The agent can only upload a staged file with `upload_file`; it cannot browse arbitrary local paths or silently choose files.
 
 The background worker listens for completed browser downloads and can list recent downloads with `list_downloads`. Download metadata is included in the model context so the agent can reference recent PDF downloads by `downloadId`.
 
 The agent can summarize normal web pages with `summarize_page`. Full-page prose is extracted with Mozilla Readability and converted to Markdown; form controls and media are removed before conversion. `read_page` provides that cleaned document to the next agent step, while `extract` remains the structured path for headings, links, tables, and forms.
 
-It can summarize PDFs from a staged PDF, a PDF URL, the current PDF tab URL, or a recent PDF download source with `summarize_pdf`. PDF text extraction uses the open-source `pdfjs-dist` package with a lightweight fallback extractor.
+It can summarize PDFs from a staged PDF, a PDF URL, the current PDF tab URL, or a recent PDF download source with `summarize_pdf`. The side panel extracts PDF text with the open-source `pdfjs-dist` package, because PDF.js cannot run in a service worker. If that fails, a lightweight fallback extractor is used.
 
 ## Completion, Waiting, and Visual Fallback
 
@@ -194,19 +211,45 @@ Every run has a requirement ledger. The model proposes requirements, but the ext
 
 `press_key` supports `Tab`, `Shift+Tab`, `PageUp`, and `PageDown`. PageUp/PageDown scroll the selected page or nested scroll container without advancing input focus. Unknown or missing keys are rejected rather than silently becoming Tab. Skipped/repeated fills no longer automatically press Tab. Existing nonempty field values remain preserved. `read_page` reads content but does not move the viewport or create new actionable element IDs; the planner must scroll and use the current observation rather than guess IDs from earlier steps.
 
-Before another LLM step, ordinary browser interactions automatically wait for a complete, unchanged DOM across consecutive samples (at least 800ms, capped at 3 seconds), then the loop takes a fresh observation. The stability signature includes visible text, interactive control values/states, open shadow roots, and accessible same-origin frames. Navigation actions separately wait for Chrome tab completion. For workflows with a specific delayed completion signal, use `wait_for` explicitly.
+Before another LLM step, ordinary browser interactions automatically wait for a complete, unchanged DOM across consecutive samples (at least 1 second, capped at 3 seconds), then the loop takes a fresh observation. The stability signature includes visible text, interactive control values/states, open shadow roots, and accessible same-origin frames. Navigation actions separately wait for Chrome tab completion and then up to 1.5 seconds more.
+
+Both waits end early when the page looks ready and shows no sign of loading. After an interaction, that means new visible text or newly enabled controls, followed by 300ms without changes. After a page load, it means text or controls in the middle of the screen, followed by 500ms without changes. Signs of loading are busy regions, spinners, skeletons, endless animations, and English loading messages. A result that arrives late without any such sign can be missed, so use `wait_for` explicitly for workflows with a specific delayed completion signal.
 
 `inspect_screenshot` is an explicit fallback for charts, canvas, diagrams, layout, and icon-only controls. It captures only the visible active tab when that tab belongs to the current agent run. The image is resized, sent to the model once, redacted from debug logs, and never persisted. If the provider rejects visual input, the step is retried text-only and vision is disabled for that run.
 
-## Run History
+## Repeated Actions
 
-The History view stores up to 50 sanitized reports with task status, requirement progress, findings, final Markdown output, and usage. Reports can be copied, rerun on the current page, deleted individually, or cleared. Runs left active by a service-worker restart are marked `interrupted`.
+When the LLM planner asks for the same actions on a page that looks unchanged for the third time, it is told so and sent a screenshot. The fifth time, the task ends instead. Waiting is not counted. A change that shows only in pixels, such as on a canvas or an image carousel, also looks unchanged.
+
+## Past Tasks
+
+**Past tasks** lists saved conversations together with their run reports. Search covers both; the status and domain filters apply to reports only. Select an entry to reopen its conversation.
+
+The browser profile stores up to 50 sanitized reports with task status, requirement progress, findings, final Markdown output, and usage. Reports can be copied, rerun on the current page, deleted individually, or cleared. Runs left active by a service-worker restart are marked `interrupted`.
 
 ## Chat
 
-The Chat view shows user requests, final Markdown answers, page and PDF summaries, and questions that need user input. Each assistant message includes its persisted end-to-end response duration as an unlabeled compact value. Replies to questions retain the paused task context. Each prior user message has a rerun action that submits the same prompt as a new turn. Up to 100 chat messages are stored locally and can be cleared from the Chat header. Suggestions can be edited, added, deleted, or reset and are stored locally in the browser profile. They fold after the first message but remain available from the Suggestions chevron.
+The chat shows user requests, final Markdown answers, page and PDF summaries, and questions that need user input. A question can offer up to three suggested answers; selecting one sends it. Answers have a **Copy** button, and a finished task has a summary with its steps, usage, and **Export report**. The line above the message box names the page that the next task will use. Messages without a task summary show their response time. Replies to questions retain the paused task context. Each prior user message has a rerun action that submits the same prompt as a new turn. Up to 100 chat messages are stored locally and can be cleared from the chat header. Suggestions can be edited, added, deleted, or reset under **Settings > Advanced** and are stored locally in the browser profile. They are listed on an empty chat and stay available from **+ > Suggestions** afterwards. Deleting a chat, a report, or a profile takes a second click.
 
-On the first request, one model call receives the recent conversation and current browser observation, then returns `mode: "chat"` with a direct answer or `mode: "browser"` with the first browser action. This avoids a separate classification request. Browser-task continuations and later agent steps stay in browser mode. Chat shows only the latest timed action while work is running; the full operational log remains in Console. During a model request, Chat displays a short thinking status. The composer Send button becomes Stop for the full active task; Stop aborts the model HTTP request immediately and cancels the remaining task without creating an error reply.
+On the first request, one model call receives the recent conversation and current browser observation, then returns `mode: "chat"` with a direct answer or `mode: "browser"` with the first browser action. This avoids a separate classification request. Browser-task continuations and later agent steps stay in browser mode. While work is running, the chat lists the latest steps in plain words; the full operational log is in **Activity log and usage** below the message box. Pointing at a step in either list, or focusing it with the keyboard, highlights its control on the page. The line below the steps says whether the agent is deciding, working, or waiting for approval. Pressing Enter does not send a message while a task runs, because that would cancel the task. The composer Send button becomes Stop for the full active task; Stop aborts the model HTTP request immediately and cancels the remaining task without creating an error reply.
+
+When a request fails or the step limit is reached, **Continue from this page** starts a new run on the same tab with the requirements, evidence, and findings collected so far. Only the latest unfinished run is kept, in memory. If the service worker has restarted, the task starts again from the beginning.
+
+## Form Approval
+
+With **Ask me before sending forms** on, the agent pauses before it clicks a submit control, presses Enter in a form, or clicks a control whose label starts with a word such as Send, Publish, Post, or Pay. The side panel shows the site, the control, and the form's values, with passwords hidden. **Send** continues, and **Don't send, stop** ends the task. If the form changes during the review, it is not sent and the agent looks at the page again. Search and sign-in forms also ask.
+
+This detects ordinary HTML forms and English labels. A page that submits data from an unusual control can bypass it, so it does not replace reviewing the task.
+
+## Autonomous Mode
+
+**Settings > Work autonomously** stops the agent from waiting for you. It applies from the next task and is not stored in AI profiles.
+
+- Forms are sent without approval, whatever **Ask me before sending forms** was set to. That choice returns when you turn autonomous mode off.
+- The model is told to decide by itself. If it still asks a question, the question is sent back to it instead of being shown. After two refused questions in a row, the next one ends the task and appears in the chat.
+- When only you can supply something, such as a password or a file, the agent is told to finish the rest and report a partial result.
+
+CAUTION: Nothing asks before a form, message, post, or purchase is sent. Use it for tasks whose result you can undo or accept, and use Stop when needed.
 
 ## Iframes and Shadow DOM
 
@@ -216,7 +259,7 @@ Cross-origin iframes and closed shadow roots are detected as inaccessible where 
 
 ## Token Dashboard
 
-The Console tab includes the operational action log and a token dashboard that updates after each model request:
+**Activity log and usage** below the message box contains the action log and a token dashboard that updates after each model request:
 
 - prompt, cached prompt, completion, and total tokens
 - cache hit requests and cached-token percentage
@@ -224,7 +267,7 @@ The Console tab includes the operational action log and a token dashboard that u
 - status of the last model request
 - estimated cost when pricing rates are configured in Settings
 
-Cost estimates use the configured USD per 1M token rates. If no rates are configured, token and latency metrics still update and the cost tile shows `Set rates`.
+Cost estimates use the configured USD per 1M token rates. If no rates are configured, token and latency metrics still update and the cost tile shows `Not set`.
 
 ## Agent Loop
 
@@ -267,7 +310,7 @@ Supported action types are `click`, `multi_click`, `drag`, `multi_drag`, `upload
 
 The agent tracks tabs with aliases (`tab-1`, `tab-2`, ...). A same-tab task leaves the seed tab ungrouped. When the agent first opens or adopts an additional tab, it atomically moves the seed and new tab into one visible `AI Agent` tab group; later owned tabs join that group. Only the seed tab, extension-created tabs, and popups opened by an owned tab are accessible. Removing a tab from an established group revokes agent access. The model receives a compact tracked-tab list every step, but only the active tab's DOM observation is sent. To interact with another tab, the model must switch to that alias first and wait for the next observation.
 
-Page observations are trimmed to roughly 4,000 input tokens. The readable text window is scroll-aware, so as the page scrolls down, old upper-page text drops out and lower-page text enters the model context.
+Page observations are trimmed to roughly 4,000 input tokens. Only as many elements as could fit that budget are described (534 at the default), starting with those nearest the viewport and always including radios, checkboxes, file inputs and the focused element. The readable text window is scroll-aware, so as the page scrolls down, old upper-page text drops out and lower-page text enters the model context.
 
 ## Known First-Version Limits
 

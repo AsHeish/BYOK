@@ -8,6 +8,9 @@ import type {
 } from "../shared/types";
 
 let observationTextChars = 4000 * 4;
+const MIN_DESCRIBED_ELEMENTS = 200;
+// Deliberately below the length of a real element line in the prompt.
+const MIN_PROMPT_CHARS_PER_ELEMENT = 30;
 const MAX_ELEMENT_CONTEXT_CHARS = 900;
 const MAX_DOM_ROOTS = 30;
 const MAX_FRAME_DEPTH = 2;
@@ -105,6 +108,7 @@ let nextFrameId = 1;
 let lastScrollDirection: "up" | "down" | "left" | "right" = "down";
 
 type QueryRoot = Document | ShadowRoot;
+type QuestionRoots = Map<Node, boolean>;
 
 interface DomRootContext {
   root: QueryRoot;
@@ -140,10 +144,17 @@ export function observePage(observationTokenLimit?: number): PageObservation {
   currentElementInfo.clear();
 
   const contexts = collectDomContexts();
-  const interactiveElements = getCandidateInteractiveElements(contexts)
-    .filter(isVisibleElement)
-    .sort(compareElementsForCurrentViewport);
-  const elements = interactiveElements.map(toElementInfo);
+  const interactiveElements = sortForCurrentViewport(
+    getCandidateInteractiveElements(contexts).filter(isVisibleElement),
+  );
+  // Every visible element stays addressable, including those left undescribed.
+  for (const element of interactiveElements) {
+    currentElements.set(getOrCreateElementId(element), element);
+  }
+  const questionRoots: QuestionRoots = new Map();
+  const elements = selectDescribedElements(interactiveElements).map((element) =>
+    toElementInfo(element, questionRoots),
+  );
   const privateValues = queryAllInContexts(
     contexts,
     "input,textarea,[contenteditable='true']",
@@ -163,7 +174,7 @@ export function observePage(observationTokenLimit?: number): PageObservation {
 
   return {
     documentId,
-    formState: getFormStateFingerprint(),
+    formState: getFormStateFingerprint(contexts),
     isLoading:
       document.readyState !== "complete" ||
       queryAllInContexts(
@@ -449,7 +460,7 @@ function visibleScrollArea(element: HTMLElement): number {
   return area;
 }
 
-function collectDomContexts(): DomContextCollection {
+export function collectDomContexts(): DomContextCollection {
   const contexts: DomRootContext[] = [];
   const frames: PageFrameInfo[] = [];
   const seenRoots = new WeakSet<QueryRoot>();
@@ -528,7 +539,7 @@ function collectDomContexts(): DomContextCollection {
   return { roots: contexts, frames };
 }
 
-function queryAllInContexts(
+export function queryAllInContexts(
   contexts: DomContextCollection,
   selector: string,
 ): HTMLElement[] {
@@ -670,9 +681,11 @@ export function getDocumentId(): string {
   return documentId;
 }
 
-export function getFormStateFingerprint(): string {
+export function getFormStateFingerprint(
+  contexts = collectDomContexts(),
+): string {
   const controls = queryAllInContexts(
-    collectDomContexts(),
+    contexts,
     "input,textarea,select,[contenteditable='true']",
   ).filter((element) => !isSensitiveElement(element));
   return hashText(
@@ -741,6 +754,7 @@ export function findMappedElementReplacement(
   }
 
   const contexts = collectDomContexts();
+  const questionRoots: QuestionRoots = new Map();
   let bestMatch:
     | { element: HTMLElement; score: number; tiedMatches: number }
     | undefined;
@@ -751,7 +765,10 @@ export function findMappedElementReplacement(
       continue;
     }
 
-    const score = scoreElementMatch(snapshot, toElementInfo(candidate));
+    const score = scoreElementMatch(
+      snapshot,
+      toElementInfo(candidate, questionRoots),
+    );
     if (!bestMatch || score > bestMatch.score) {
       bestMatch = { element: candidate, score, tiedMatches: 1 };
     } else if (score === bestMatch.score) {
@@ -792,7 +809,10 @@ export function extractPageData(): ExtractedPageData {
   };
 }
 
-function toElementInfo(element: HTMLElement): DomElementInfo {
+function toElementInfo(
+  element: HTMLElement,
+  questionRoots: QuestionRoots,
+): DomElementInfo {
   const id = getOrCreateElementId(element);
   currentElements.set(id, element);
 
@@ -802,7 +822,9 @@ function toElementInfo(element: HTMLElement): DomElementInfo {
   const select = isSelectElement(element) ? element : undefined;
   const nestedInput = input || getPrimaryTextEditableDescendant(element);
   const nestedSelect = select || getPrimarySelectDescendant(element);
-  const questionContext = getElementQuestionContext(element);
+  const questionContext = rootMentionsQuestion(element, questionRoots)
+    ? getElementQuestionContext(element)
+    : undefined;
   const isDraggable = isDraggableElement(element);
   const isDropTarget = isDropTargetElement(element);
   const sensitive = isSensitiveElement(element);
@@ -1067,11 +1089,38 @@ function scoreBlockForCurrentViewport(rect: DOMRect): number {
   return viewportHeight * 4 + Math.abs(rect.bottom);
 }
 
-function compareElementsForCurrentViewport(
-  a: HTMLElement,
-  b: HTMLElement,
-): number {
-  return scoreElementForCurrentViewport(a) - scoreElementForCurrentViewport(b);
+// Scores each element once, because reading its position is costly.
+function sortForCurrentViewport(elements: HTMLElement[]): HTMLElement[] {
+  return elements
+    .map((element) => ({
+      element,
+      score: scoreElementForCurrentViewport(element),
+    }))
+    .sort((a, b) => a.score - b.score)
+    .map(({ element }) => element);
+}
+
+// The prompt is trimmed to the token budget, and describing an element is the costly
+// part of an observation, so only as many as could fit are described. Choices, the
+// focused element and file inputs are kept wherever they are on the page.
+function selectDescribedElements(sorted: HTMLElement[]): HTMLElement[] {
+  const limit = Math.max(
+    MIN_DESCRIBED_ELEMENTS,
+    Math.ceil(observationTextChars / MIN_PROMPT_CHARS_PER_ELEMENT),
+  );
+  if (sorted.length <= limit) return sorted;
+  const priority = sorted.filter(
+    (element) =>
+      element.matches(
+        "input[type='radio'],input[type='checkbox'],input[type='file'],[role='radio'],[role='checkbox']",
+      ) || isElementFocused(element),
+  );
+  const selected = new Set<HTMLElement>();
+  for (const element of [...priority, ...sorted]) {
+    if (selected.size >= limit) break;
+    selected.add(element);
+  }
+  return sorted.filter((element) => selected.has(element));
 }
 
 function scoreElementForCurrentViewport(element: HTMLElement): number {
@@ -1277,6 +1326,24 @@ function getCheckedState(
   }
 
   return undefined;
+}
+
+// Reading every ancestor's text dominates observation time on large pages, so only
+// search for a question when the element's document or shadow root mentions one.
+function rootMentionsQuestion(
+  element: HTMLElement,
+  questionRoots: QuestionRoots,
+): boolean {
+  const root = element.getRootNode();
+  let mentionsQuestion = questionRoots.get(root);
+  if (mentionsQuestion === undefined) {
+    const text = isDocumentRoot(root)
+      ? root.documentElement?.textContent
+      : root.textContent;
+    mentionsQuestion = /Problem\s*Statement\s*\d/i.test(text || "");
+    questionRoots.set(root, mentionsQuestion);
+  }
+  return mentionsQuestion;
 }
 
 function getElementQuestionContext(
@@ -1549,7 +1616,21 @@ function isElementFocused(element: HTMLElement): boolean {
   );
 }
 
-function isVisibleElement(element: Element): element is HTMLElement {
+export function getHitElement(
+  ownerDocument: Document,
+  clientX: number,
+  clientY: number,
+): Element | null {
+  let hit = ownerDocument.elementFromPoint(clientX, clientY);
+  while (hit?.shadowRoot?.elementFromPoint) {
+    const inner = hit.shadowRoot.elementFromPoint(clientX, clientY);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  return hit;
+}
+
+export function isVisibleElement(element: Element): element is HTMLElement {
   if (!isHtmlElement(element)) {
     return false;
   }
@@ -1604,6 +1685,7 @@ function extractTables(
 function extractForms(
   contexts = collectDomContexts(),
 ): ExtractedPageData["forms"] {
+  const questionRoots: QuestionRoots = new Map();
   return queryAllInContexts(contexts, "form")
     .filter(isVisibleElement)
     .slice(0, 10)
@@ -1611,7 +1693,7 @@ function extractForms(
       const controls = queryDescendants(form, interactiveSelector)
         .filter(isVisibleElement)
         .slice(0, 40)
-        .map(toElementInfo);
+        .map((control) => toElementInfo(control, questionRoots));
       const labels = controls
         .map(
           (control) =>
@@ -1737,10 +1819,22 @@ function isHtmlElement(
     : element.nodeType === 1;
 }
 
+const TAG_NAMES: Partial<Record<HtmlConstructorName, string>> = {
+  HTMLInputElement: "input",
+  HTMLTextAreaElement: "textarea",
+  HTMLSelectElement: "select",
+  HTMLButtonElement: "button",
+  HTMLAnchorElement: "a",
+  HTMLLabelElement: "label",
+};
+
 function isElementInstance<T extends HTMLElement>(
   element: Element,
   constructorName: HtmlConstructorName,
 ): element is T {
+  // Most elements are not of the asked kind, and the tag name rules them out cheaply.
+  const tag = TAG_NAMES[constructorName];
+  if (tag && element.localName !== tag) return false;
   const ctor = element.ownerDocument.defaultView?.[constructorName];
   return typeof ctor === "function" && element instanceof ctor;
 }

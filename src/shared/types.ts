@@ -48,6 +48,10 @@ export interface AgentSettings {
   inputTokenCostPerMillion?: number;
   cachedInputTokenCostPerMillion?: number;
   outputTokenCostPerMillion?: number;
+  // Never waits for the user: no form approval, and questions go back to the model.
+  autonomous?: boolean;
+  askBeforeSending?: boolean;
+  highlightActions?: boolean;
   saveRunHistory: boolean;
   theme: "light" | "dark";
   jev?: JevSettings;
@@ -150,6 +154,7 @@ export interface AgentActionGuard {
 }
 
 export interface AgentAction {
+  suggestions?: string[];
   type: AgentActionType;
   guard?: AgentActionGuard;
   elementId?: string;
@@ -287,6 +292,8 @@ export interface RunEvidence {
   id: string;
   kind: "observation" | "action" | "finding" | "download" | "user";
   summary: string;
+  // What the agent did in plain words, for people. The summary is written for the model.
+  step?: string;
   tabAlias?: string;
   url?: string;
   createdAt: number;
@@ -396,6 +403,18 @@ export interface ContentWaitCheckRequest {
   text?: string;
   elementId?: string;
   baselineUrl?: string;
+  settlingAfter?: SettlingAfter;
+}
+
+export type SettlingAfter = "interaction" | "navigation";
+
+// "responded": the page visibly reacted to the last action.
+// "new-view": another document or URL is showing real content.
+export type SettlementEvidence = "responded" | "new-view";
+
+export interface PageSettlementSignals {
+  evidence?: SettlementEvidence;
+  completedRequests: number;
 }
 
 export interface ContentWaitCheckResult {
@@ -403,6 +422,7 @@ export interface ContentWaitCheckResult {
   signature: string;
   url: string;
   readyState: DocumentReadyState;
+  settlement?: PageSettlementSignals;
 }
 
 export interface StagedUploadFile {
@@ -434,6 +454,9 @@ export interface ExtractedPageData {
 }
 
 export interface AgentLogEntry {
+  // Set only for the steps of a run, which the chat lists while the agent works.
+  runId?: string;
+  target?: { tabId: number; elementId: string; fingerprint: string };
   id: string;
   level: "info" | "success" | "warning" | "error";
   message: string;
@@ -443,6 +466,7 @@ export interface AgentLogEntry {
 }
 
 export interface ModelRetryStatus {
+  title?: string;
   message: string;
   attempt: number;
   maxAttempts: number;
@@ -479,6 +503,7 @@ export interface AgentChatAttachment {
 }
 
 export interface AgentChatMessage {
+  suggestions?: string[];
   id: string;
   role: "user" | "assistant";
   content: string;
@@ -499,6 +524,7 @@ export interface SafetyDecision {
 }
 
 export interface ChatSendOptions {
+  retryRunId?: string;
   tabIds?: number[];
   selection?: PageSelectionInfo;
   images?: AgentChatAttachment[];
@@ -565,8 +591,9 @@ export type BackgroundToSidePanelMessage =
   | { type: "USAGE_UPDATE"; usage: AgentUsageSnapshot };
 
 export type BackgroundToContentMessage =
+  | { type: "CONTENT_HIGHLIGHT"; elementId: string; fingerprint: string }
   | { type: "CONTENT_OBSERVE"; observationTokenLimit?: number }
-  | { type: "CONTENT_EXECUTE"; action: AgentAction }
+  | { type: "CONTENT_EXECUTE"; highlight?: boolean; askBeforeSending?: boolean; action: AgentAction; trackResponse?: boolean }
   | { type: "CONTENT_READ_PAGE" }
   | { type: "CONTENT_GET_SELECTION" }
   | { type: "CONTENT_CHECK_WAIT"; request: ContentWaitCheckRequest };

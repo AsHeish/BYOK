@@ -2,7 +2,8 @@ import { ModelRequestCancelledError, type ModelRequestTransport } from "./modelC
 import { JEV_MODEL } from "../shared/defaults";
 
 export { JEV_MODEL };
-export const JEV_TIMEOUT_MS = 2_000;
+// Answers take about 0.3 seconds. The rest allows for a busy computer, because giving up costs an LLM call.
+export const JEV_TIMEOUT_MS = 4_000;
 const PROBABILITY_SUM_TOLERANCE = 0.02;
 
 export interface JevChoice {
@@ -28,8 +29,12 @@ export interface JevQuestionsResult {
 export interface JevDecision extends JevChoice, Omit<JevQuestionsResult, "answers"> {}
 
 export class JevDecisionError extends Error {
-  constructor(message: string, readonly elapsedMs: number, readonly status?: number) {
+  // Transient failures say nothing about the next request, so Jev may be tried again later in the run.
+  readonly transient: boolean;
+
+  constructor(message: string, readonly elapsedMs: number, readonly status?: number, timedOut = false) {
     super(message);
+    this.transient = timedOut || status === 429 || (status !== undefined && status >= 500);
     this.name = "JevDecisionError";
   }
 }
@@ -109,7 +114,7 @@ export async function requestJevQuestions(
       throw new ModelRequestCancelledError();
     }
     if (controller.signal.aborted) {
-      throw new JevDecisionError("Jev decision timed out.", Date.now() - startedAt);
+      throw new JevDecisionError("Jev decision timed out.", Date.now() - startedAt, undefined, true);
     }
     if (!response.ok) {
       throw new JevDecisionError(`Jev returned HTTP ${response.status}.`, Date.now() - startedAt, response.status);
@@ -179,6 +184,8 @@ export async function requestJevQuestions(
     throw new JevDecisionError(
       controller.signal.aborted ? "Jev decision timed out." : "Jev request failed or returned malformed JSON.",
       Date.now() - startedAt,
+      undefined,
+      controller.signal.aborted,
     );
   } finally {
     clearTimeout(timeout);

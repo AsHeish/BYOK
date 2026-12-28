@@ -1,21 +1,27 @@
+import { bytesToDataUrl } from "../shared/fileData";
 import { createId } from "../shared/ids";
 import {
   MODEL_TRANSPORT_PORT_NAME,
   type BackgroundToModelTransportMessage,
+  type ModelTransportFetchRequest,
+  type ModelTransportFetchResult,
+  type ModelTransportPdfResult,
+  type ModelTransportReadPdfRequest,
   type ModelTransportToBackgroundMessage,
+  type PdfPages,
+  type PdfReadLimits,
 } from "../shared/modelTransport";
-import type {
-  ModelHttpRequest,
-  ModelHttpResponse,
-  ModelRequestTransport,
-} from "./modelClient";
+import type { ModelHttpRequest, ModelRequestTransport } from "./modelClient";
+
+type TransportRequest = ModelTransportFetchRequest | ModelTransportReadPdfRequest;
+type TransportResult = ModelTransportFetchResult | ModelTransportPdfResult;
 
 interface PendingModelRequest {
   port: chrome.runtime.Port;
   signal: AbortSignal;
   onAbort: () => void;
   onChunk?: (chunk: string) => void;
-  resolve: (response: ModelHttpResponse) => void;
+  resolve: (result: TransportResult) => void;
   reject: (error: Error) => void;
 }
 
@@ -49,30 +55,67 @@ export function registerModelTransportBroker(): void {
 
 export const requestModelThroughSidePanel: ModelRequestTransport = (
   request: ModelHttpRequest,
-): Promise<ModelHttpResponse> => {
-  if (request.signal.aborted) {
+) =>
+  requestThroughSidePanel(
+    {
+      type: "MODEL_TRANSPORT_FETCH",
+      requestId: createId("model-request"),
+      endpoint: request.endpoint,
+      headers: request.headers,
+      body: request.body,
+      stream: Boolean(request.onChunk),
+    },
+    request.signal,
+    request.onChunk,
+  ).then((result) => (result as ModelTransportFetchResult).response);
+
+export async function readPdfThroughSidePanel(
+  bytes: Uint8Array,
+  limits: PdfReadLimits,
+  signal: AbortSignal,
+): Promise<PdfPages> {
+  const result = await requestThroughSidePanel(
+    {
+      type: "MODEL_TRANSPORT_READ_PDF",
+      requestId: createId("pdf-request"),
+      dataUrl: bytesToDataUrl(bytes),
+      ...limits,
+    },
+    signal,
+  );
+  return (result as ModelTransportPdfResult).pdf;
+}
+
+function requestThroughSidePanel(
+  request: TransportRequest,
+  signal: AbortSignal,
+  onChunk?: (chunk: string) => void,
+): Promise<TransportResult> {
+  if (signal.aborted) {
     return Promise.reject(createAbortError());
   }
 
   const port = connectedPorts.at(-1);
   if (!port) {
-    return waitForConnectedPort(request.signal)
-      .then((connectedPort) => requestModelThroughPort(connectedPort, request));
+    return waitForConnectedPort(signal)
+      .then((connectedPort) => requestThroughPort(connectedPort, request, signal, onChunk));
   }
 
-  return requestModelThroughPort(port, request);
-};
+  return requestThroughPort(port, request, signal, onChunk);
+}
 
-function requestModelThroughPort(
+function requestThroughPort(
   port: chrome.runtime.Port,
-  request: ModelHttpRequest,
-): Promise<ModelHttpResponse> {
-  if (request.signal.aborted) {
+  request: TransportRequest,
+  signal: AbortSignal,
+  onChunk?: (chunk: string) => void,
+): Promise<TransportResult> {
+  if (signal.aborted) {
     return Promise.reject(createAbortError());
   }
 
-  const requestId = createId("model-request");
-  return new Promise<ModelHttpResponse>((resolve, reject) => {
+  const { requestId } = request;
+  return new Promise<TransportResult>((resolve, reject) => {
     const onAbort = () => {
       const pending = pendingRequests.get(requestId);
       if (!pending) {
@@ -84,24 +127,17 @@ function requestModelThroughPort(
     };
     const pending: PendingModelRequest = {
       port,
-      signal: request.signal,
+      signal,
       onAbort,
-      onChunk: request.onChunk,
+      onChunk,
       resolve,
       reject,
     };
     pendingRequests.set(requestId, pending);
-    request.signal.addEventListener("abort", onAbort, { once: true });
+    signal.addEventListener("abort", onAbort, { once: true });
 
     try {
-      port.postMessage({
-        type: "MODEL_TRANSPORT_FETCH",
-        requestId,
-        endpoint: request.endpoint,
-        headers: request.headers,
-        body: request.body,
-        stream: Boolean(request.onChunk),
-      } satisfies BackgroundToModelTransportMessage);
+      port.postMessage(request satisfies BackgroundToModelTransportMessage);
     } catch (error) {
       clearPendingRequest(requestId, pending);
       reject(error instanceof Error ? error : new Error(String(error)));
@@ -165,7 +201,7 @@ function handleTransportMessage(
     pending.reject(new Error(message.message));
     return;
   }
-  pending.resolve(message.response);
+  pending.resolve(message);
 }
 
 function rejectRequestsForPort(port: chrome.runtime.Port, message: string): void {

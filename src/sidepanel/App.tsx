@@ -1,10 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  MessageCircle,
-  History as HistoryIcon,
-  MoreVertical,
+  ArrowLeft,
   Moon,
-  SlidersHorizontal,
   SquareTerminal,
   Sun
 } from "lucide-react";
@@ -14,6 +11,8 @@ import {
   RUN_REPORTS_KEY,
   clearRunReports,
   deleteRunReport,
+  applyConfigurationProfile,
+  loadConfigurationProfiles,
   loadRunReports,
   loadSettings,
   saveSettings,
@@ -34,17 +33,21 @@ import type {
   SidePanelToBackgroundMessage
 } from "../shared/types";
 import { ActionLog } from "./components/ActionLog";
+import { FormReview } from "./components/FormReview";
 import { ChatPanel } from "./components/ChatPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { UsageDashboard } from "./components/UsageDashboard";
 import { RunHistory } from "./components/RunHistory";
 import { connectModelTransport } from "./modelTransport";
+import { useActivePage } from "./useActivePage";
 
-type View = "chat" | "history" | "console" | "settings";
+type View = "chat" | "history" | "settings";
 const AGENT_STATE_RECONCILE_INTERVAL_MS = 10_000;
 
 export function App() {
   const [view, setView] = useState<View>("chat");
+  const [profiles, setProfiles] = useState<Awaited<ReturnType<typeof loadConfigurationProfiles>>>([]);
+  const [setup, setSetup] = useState(false);
   const [settings, setSettings] = useState<AgentSettings>(DEFAULT_SETTINGS);
   const [logs, setLogs] = useState<AgentLogEntry[]>([]);
   const [chatMessages, setChatMessages] = useState<AgentChatMessage[]>([]);
@@ -61,11 +64,18 @@ export function App() {
   const [modelRetryStatus, setModelRetryStatus] = useState<ModelRetryStatus>();
   const [workers, setWorkers] = useState<ParallelWorkerStatus[]>([]);
   const [notice, setNotice] = useState<string | undefined>();
+  const page = useActivePage();
 
   useEffect(() => connectModelTransport(), []);
 
   useEffect(() => {
-    void loadSettings().then(setSettings);
+    void loadSettings().then(saved => {
+      setSettings(saved);
+      if (!hasRequiredCredentials(saved)) {
+        setSetup(true);
+        setView("settings");
+      }
+    });
     void loadRunReports().then(setReports);
     void sendBackgroundMessage({ type: "SIDEPANEL_GET_STATE" }).then((state) => {
       if (isAgentState(state)) {
@@ -212,6 +222,10 @@ export function App() {
     return () => window.clearInterval(intervalId);
   }, [running]);
 
+  useEffect(() => {
+    if (view === "chat") void loadConfigurationProfiles().then(setProfiles);
+  }, [view]);
+
   const isConfigured = useMemo(
     () => hasRequiredCredentials(settings),
     [settings],
@@ -222,8 +236,59 @@ export function App() {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
+  const [reviews, setReviews] = useState<{
+    origin: string;
+    label: string;
+    fields: string[];
+    respond: (approved: boolean) => void;
+  }[]>([]);
+
+  useEffect(() => {
+    const pending = new Set<(approved: boolean) => void>();
+    function review(message: { type: string; origin: string; label: string; fields: string[] },
+      sender: chrome.runtime.MessageSender, respond: (approved: boolean) => void) {
+      if (message.type !== "FORM_REVIEW" || !sender.tab) return false;
+      const finish = (approved: boolean) => {
+        if (!pending.delete(finish)) return;
+        respond(approved);
+        setReviews(queue => queue.filter(item => item.respond !== finish));
+      };
+      pending.add(finish);
+      setView("chat");
+      setReviews(queue => [...queue, { ...message, respond: finish }]);
+      return true;
+    }
+    chrome.runtime.onMessage.addListener(review);
+    return () => {
+      chrome.runtime.onMessage.removeListener(review);
+      pending.forEach(finish => finish(false));
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!running) reviews.forEach(item => item.respond(false));
+  }, [running, reviews]);
+
+  const [dirty, setDirty] = useState(false);
+  const [savedSettings, setSavedSettings] = useState<AgentSettings>();
+  const canSave = isConfigured && Boolean(settings.model.trim());
+  const saveStatus = !dirty || setup ? ""
+    : savedSettings === settings ? "Saved"
+      : canSave ? "Saving…"
+        : "Not saved yet: the connection is incomplete";
+  useEffect(() => {
+    if (!dirty || setup || !canSave) return;
+    const timer = window.setTimeout(() => {
+      void saveSettings(settings)
+        .then(() => setSavedSettings(settings))
+        .catch(error => setNotice(String(error)));
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [dirty, settings, canSave, setup]);
+
   async function handleSaveSettings() {
     await saveSettings(settings);
+    setDirty(false);
     setNotice("Settings saved.");
     window.setTimeout(() => setNotice(undefined), 1800);
   }
@@ -311,6 +376,7 @@ export function App() {
   }
 
   async function handleStop() {
+    reviews.forEach(item => item.respond(false));
     await sendBackgroundMessage({ type: "SIDEPANEL_STOP_TASK" });
   }
 
@@ -355,18 +421,14 @@ export function App() {
 
   return (
     <main className="app-shell">
-      <header className="topbar">
+      {/* The chat has a visible header of its own. */}
+      {view === "chat" ? <h1 className="sr-only">Browser agent</h1> : <header className="topbar">
         <div className="brand-line">
-          <span className="brand-mark" aria-hidden="true">
-            BA
-          </span>
-          <h1>BYOK Agent</h1>
-          <p className="status-pill">
-            <span className={`status-dot ${running ? "running" : isConfigured ? "ready" : "needs-settings"}`} />
-            {running ? "Running" : isConfigured ? "Ready" : "Needs setup"}
-          </p>
+          {!setup && <button type="button" className="header-icon-button" aria-label="Chat" title="Back to the chat" onClick={() => setView("chat")}><ArrowLeft /></button>}
+          <h1>{setup ? "Welcome" : view === "settings" ? "Settings" : "Past tasks"}</h1>
+          {view === "settings" && <span className="save-status" role="status">{saveStatus}</span>}
         </div>
-        <div className="top-actions">
+        {view === "settings" && <div className="top-actions">
           <button
             type="button"
             className="header-icon-button theme-toggle"
@@ -376,93 +438,107 @@ export function App() {
           >
             {theme === "dark" ? <Sun /> : <Moon />}
           </button>
-          <button
-            type="button"
-            className="header-icon-button more-button"
-            aria-label="Open settings"
-            title="Open settings"
-            onClick={() => setView("settings")}
-          >
-            <MoreVertical />
-          </button>
-        </div>
-      </header>
+        </div>}
+      </header>}
 
-      <nav className="tabs" aria-label="Side panel views">
-        <button type="button" className={view === "chat" ? "active" : ""} onClick={() => setView("chat")}>
-          <MessageCircle aria-hidden="true" />
-          <span>Chat</span>
-        </button>
-        <button type="button" className={view === "history" ? "active" : ""} onClick={() => setView("history")}>
-          <HistoryIcon aria-hidden="true" />
-          <span>History</span>
-        </button>
-        <button type="button" className={view === "console" ? "active" : ""} onClick={() => setView("console")}>
-          <SquareTerminal aria-hidden="true" />
-          <span>Console</span>
-        </button>
-        <button type="button" className={view === "settings" ? "active" : ""} onClick={() => setView("settings")}>
-          <SlidersHorizontal aria-hidden="true" />
-          <span>Settings</span>
-        </button>
-      </nav>
-
+      {reviews[0] && <FormReview
+        {...reviews[0]}
+        onCancel={() => void handleStop()}
+        onSend={() => reviews[0].respond(true)}
+      />}
       {notice ? <div className="notice">{notice}</div> : null}
 
-      <div className={`view-scroll ${view}-view`}>
-        {view === "chat" ? (
-          <ChatPanel
-            messages={chatMessages}
-            threads={threads}
-            activeThreadId={activeThreadId}
-            currentLog={logs[logs.length - 1]}
-            workers={workers}
-            running={running}
-            waitingForModel={waitingForModel}
-            modelRetryStatus={modelRetryStatus}
-            disabled={!isConfigured}
-            model={settings.model}
-            synthesisModel={settings.synthesisModel}
-            jevMode={settings.jev?.mode}
-            hasJevKey={Boolean(settings.jev?.apiKey.trim())}
-            incomingSelection={incomingSelection}
-            incomingPrompt={incomingPrompt}
-            onClearIncomingSelection={() => setIncomingSelection(undefined)}
-            onListOpenTabs={handleListOpenTabs}
-            onGetPageSelection={handleGetPageSelection}
-            onSelectThread={handleSelectThread}
-            onCreateThread={handleCreateThread}
-            onRenameThread={handleRenameThread}
-            onDeleteThread={handleDeleteThread}
-            onSend={handleChat}
-            onRerun={handleChat}
-            onStop={handleStop}
-            onStopWorker={handleStopWorker}
-            onFocusWorkerTab={handleFocusWorkerTab}
-            onClear={handleClearChat}
-          />
-        ) : view === "history" ? (
+      <div className="view-scroll chat-view" hidden={view !== "chat"}>
+        <ChatPanel
+          visible={view === "chat"}
+          profiles={profiles}
+          onChooseProfile={async id => {
+            const profile = profiles.find(item => item.id === id);
+            if (!profile) return;
+            const next = applyConfigurationProfile(settings, profile);
+            await saveSettings(next);
+            setSettings(next);
+            setSetup(false);
+          }}
+          onOpenSettings={() => setView("settings")}
+          onOpenHistory={() => setView("history")}
+          page={page}
+          logs={logs}
+          reviewing={reviews.length > 0}
+          reports={reports}
+          messages={chatMessages}
+          threads={threads}
+          activeThreadId={activeThreadId}
+          workers={workers}
+          running={running}
+          waitingForModel={waitingForModel}
+          modelRetryStatus={modelRetryStatus}
+          disabled={setup || !isConfigured}
+          model={settings.model}
+          synthesisModel={settings.synthesisModel}
+          jevMode={settings.jev?.mode}
+          hasJevKey={Boolean(settings.jev?.apiKey.trim())}
+          incomingSelection={incomingSelection}
+          incomingPrompt={incomingPrompt}
+          onClearIncomingSelection={() => setIncomingSelection(undefined)}
+          onListOpenTabs={handleListOpenTabs}
+          onGetPageSelection={handleGetPageSelection}
+          onSelectThread={handleSelectThread}
+          onCreateThread={handleCreateThread}
+          onRenameThread={handleRenameThread}
+          onDeleteThread={handleDeleteThread}
+          onSend={handleChat}
+          onRerun={handleChat}
+          onStop={handleStop}
+          onStopWorker={handleStopWorker}
+          onFocusWorkerTab={handleFocusWorkerTab}
+          onClear={handleClearChat}
+        />
+        {(logs.length > 0 || usage.requestCount > 0) && (
+          <details className="task-log">
+            <summary><SquareTerminal /> Activity log and usage</summary>
+            <UsageDashboard usage={usage} />
+            <ActionLog logs={logs} />
+          </details>
+        )}
+      </div>
+      {view !== "chat" && <div className={`view-scroll ${view}-view`}>
+        {view === "history" ? (
           <RunHistory
+            threads={threads}
+            onOpenThread={async id => {
+              await handleSelectThread(id);
+              setView("chat");
+            }}
             reports={reports}
             running={running}
             onRerun={handleRerun}
             onDelete={handleDeleteRun}
             onClear={handleClearRuns}
           />
-        ) : view === "console" ? (
-          <>
-            <UsageDashboard usage={usage} />
-            <ActionLog logs={logs} />
-          </>
         ) : (
+          <>
+          {setup && <div className="setup-intro">
+            <h2>Connect your AI model</h2>
+            <p>The agent works through your own AI account. Choose the provider and paste an API key. You only do this once.</p>
+          </div>}
           <SettingsPanel
+            setup={setup}
             settings={settings}
-            onChange={setSettings}
-            onSave={handleSaveSettings}
+            onChange={next => {
+              setDirty(true);
+              setSettings(next);
+            }}
+            onSave={async () => {
+              await handleSaveSettings();
+              setSetup(false);
+              setView("chat");
+            }}
             onTestConnection={handleTestConnection}
           />
+          </>
         )}
-      </div>
+      </div>}
     </main>
   );
 }

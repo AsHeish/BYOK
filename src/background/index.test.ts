@@ -391,6 +391,236 @@ describe("configured browser budgets", () => {
   });
 });
 
+describe("steps for people", () => {
+  it("announces each step before it happens and keeps it in the report", async () => {
+    let calls = 0;
+    mocks.transport.mockImplementation(async () => llmActionResponse(
+      ++calls === 1 ? { type: "click", elementId: "el-1" } : { type: "ask_user", text: "All set" },
+    ));
+    await start("off");
+    await waitForAnswer("All set");
+    const report = (stored.byokAgentRunReports as RunReport[])[0];
+    const step = mocks.notify.mock.calls.map(([message]) => message)
+      .find((message) => message.type === "AGENT_LOG" && message.entry.runId);
+    expect(step.entry).toMatchObject({ runId: report.id, message: 'Click "Setup guide"', target: { elementId: "el-1" } });
+    await vi.waitFor(() => expect(
+      (stored.byokAgentRunReports as RunReport[])[0].evidence.flatMap((entry) => entry.step || []),
+    ).toEqual(['Click "Setup guide"']));
+  });
+});
+
+describe("autonomous mode", () => {
+  const sentForApproval = () => mocks.sendTabMessage.mock.calls
+    .filter(([, message]) => message.type === "CONTENT_EXECUTE")
+    .map(([, message]) => message.askBeforeSending);
+
+  it.each(["off", "fast"] as const)("asks before sending only when it is off (Jev %s)", async (mode) => {
+    await start(mode);
+    await vi.waitFor(() => expect(sentForApproval()).toContain(true));
+    expect(sentForApproval()).not.toContain(false);
+  });
+
+  it.each(["off", "fast"] as const)("never asks for approval (Jev %s)", async (mode) => {
+    await start(mode, { autonomous: true, askBeforeSending: true });
+    await vi.waitFor(() => expect(sentForApproval()).toContain(false));
+    expect(sentForApproval()).not.toContain(true);
+  });
+
+  it("returns a question to the model and continues", async () => {
+    let calls = 0;
+    mocks.transport.mockImplementation(async () => {
+      calls += 1;
+      return llmActionResponse(calls === 2
+        ? { type: "click", elementId: "el-1" }
+        : { type: "ask_user", text: `Question ${calls}` });
+    });
+    await start("off", { autonomous: true });
+    // One question, a click that resets the count, two refused questions, then the one that ends the run.
+    await waitForAnswer("Question 5");
+    const prompts = requests("llm").map(({ body }) => body);
+    expect(prompts).toHaveLength(5);
+    expect(prompts[0]).toContain("Autonomous mode: the user is not available");
+    expect(prompts[1]).toContain("the question was not shown to the user (Question 1)");
+    const shown = mocks.notify.mock.calls.map(([message]) => message)
+      .filter(({ message }) => message?.kind === "question");
+    expect(shown.map(({ message }) => message.content)).toEqual(["Question 5"]);
+  });
+});
+
+describe("continuing an unfinished task", () => {
+  const prompts = () => requests("llm").map(({ body }) => body);
+
+  async function resume(retryRunId: string) {
+    await send({
+      type: "SIDEPANEL_SEND_CHAT",
+      message: "Find the setup guide",
+      settings: stored.byokAgentSettings as AgentSettings,
+      options: { retryRunId },
+    });
+  }
+
+  function lastRunId() {
+    return (stored.byokAgentRunReports as RunReport[])[0].id;
+  }
+
+  it("keeps the evidence after a failed request", async () => {
+    let calls = 0;
+    mocks.transport.mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) return llmActionResponse({ type: "navigate", url: "https://example.test/docs/index" });
+      if (calls === 2) return { ok: false, status: 401, statusText: "Unauthorized", responseText: "Invalid API key" };
+      return llmActionResponse({ type: "ask_user", text: "Which guide?", suggestions: ["Setup", "Usage"] });
+    });
+    await start("off");
+    await vi.waitFor(() => expect(lastRunId() && (stored.byokAgentRunReports as RunReport[])[0].status).toBe("failed"));
+    await vi.waitFor(async () => expect(await send({ type: "SIDEPANEL_GET_STATE" })).toMatchObject({ running: false }));
+    const failedId = lastRunId();
+    await resume(failedId);
+    await waitForAnswer("Which guide?");
+    expect(prompts().at(-1)).toContain("Resuming an unfinished task");
+    expect(lastRunId()).not.toBe(failedId);
+    const question = mocks.notify.mock.calls.map(([message]) => message)
+      .find(({ message }) => message?.kind === "question");
+    expect(question.message.suggestions).toEqual(["Setup", "Usage"]);
+  });
+
+  it("keeps the evidence after the step limit", async () => {
+    mocks.transport.mockImplementation(async () =>
+      llmActionResponse({ type: "navigate", url: "https://example.test/docs/index" }));
+    await start("off", { maxSteps: 1 });
+    await vi.waitFor(() => expect((stored.byokAgentRunReports as RunReport[])[0].status).toBe("step_limit"));
+    await vi.waitFor(async () => expect(await send({ type: "SIDEPANEL_GET_STATE" })).toMatchObject({ running: false }));
+    mocks.transport.mockImplementation(async () => llmActionResponse({ type: "ask_user", text: "Resumed" }));
+    await resume(lastRunId());
+    await waitForAnswer("Resumed");
+    expect(prompts().at(-1)).toContain("Resuming an unfinished task");
+  });
+
+  it("starts afresh for a run it does not remember", async () => {
+    mocks.transport.mockImplementation(async () => llmActionResponse({ type: "ask_user", text: "Fresh start" }));
+    await start("off");
+    await waitForAnswer("Fresh start");
+    await resume("task-unknown");
+    await vi.waitFor(() => expect(prompts()).toHaveLength(2));
+    expect(prompts().at(-1)).not.toContain("Resuming an unfinished task");
+  });
+});
+
+describe("settling after actions", () => {
+  // Runs one batch of actions and reports what the loop asked of the page and the clock.
+  async function runBatch(
+    actions: AgentAction[],
+    evidence?: "responded" | "new-view",
+  ) {
+    let plannerCalls = 0;
+    mocks.transport.mockImplementation(async () => {
+      plannerCalls += 1;
+      if (plannerCalls > 1)
+        return llmActionResponse({ type: "ask_user", text: "Batch finished" });
+      const plan = { mode: "browser", risk_level: "low", actions };
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        responseText: JSON.stringify({
+          choices: [{ message: { content: JSON.stringify(plan) } }],
+        }),
+      };
+    });
+    mocks.sendTabMessage.mockImplementation(
+      async (_tabId: number, message: { type: string }) => {
+        if (message.type === "CONTENT_EXECUTE")
+          return { ok: true, message: "Done", observation: observation() };
+        if (message.type === "CONTENT_CHECK_WAIT")
+          return {
+            matched: true,
+            signature: "stable",
+            readyState: "complete",
+            url: tab.url,
+            settlement: { evidence, completedRequests: 0 },
+          };
+        return observation();
+      },
+    );
+    await start("off");
+    await waitForAnswer("Batch finished");
+    const { sleep } = await import("./chromeAsync");
+    const messages = mocks.sendTabMessage.mock.calls.map(
+      ([, message]) => message,
+    );
+    return {
+      checks: messages.filter(({ type }) => type === "CONTENT_CHECK_WAIT"),
+      executed: messages.filter(({ type }) => type === "CONTENT_EXECUTE"),
+      pauses: vi.mocked(sleep).mock.calls.map(([milliseconds]) => milliseconds),
+    };
+  }
+
+  const PAGE_DOWN: AgentAction = { type: "press_key", key: "PageDown" };
+  const NAVIGATE: AgentAction = {
+    type: "navigate",
+    url: "https://example.test/docs/index",
+  };
+
+  it("ends the wait early once the page responded", async () => {
+    const { checks } = await runBatch([PAGE_DOWN], "responded");
+    expect(checks).toHaveLength(4);
+    expect(checks[0].request).toEqual({
+      condition: "dom_stable",
+      settlingAfter: "interaction",
+    });
+  });
+
+  it("waits in full without a visible response", async () => {
+    const { checks } = await runBatch([PAGE_DOWN]);
+    expect(checks).toHaveLength(10);
+  });
+
+  it("waits in full while the tab is loading another page", async () => {
+    tab.status = "loading";
+    const { checks } = await runBatch([PAGE_DOWN], "responded");
+    expect(checks).toHaveLength(10);
+  });
+
+  it("watches a new page instead of always pausing for 1.5 seconds", async () => {
+    const { checks, pauses } = await runBatch([NAVIGATE], "new-view");
+    expect(checks).toHaveLength(6);
+    expect(checks[0].request.settlingAfter).toBe("navigation");
+    expect(pauses).not.toContain(1500);
+  });
+
+  it("waits up to 1.5 seconds for a new page that does not look ready", async () => {
+    const { checks } = await runBatch([NAVIGATE]);
+    expect(checks).toHaveLength(15);
+  });
+
+  it("pauses after wait_for, because the page may still be rendering", async () => {
+    const { pauses } = await runBatch([
+      { type: "wait_for", waitCondition: "document_ready" },
+    ]);
+    expect(pauses).toEqual([450]);
+  });
+
+  it("does not wait after actions that only read the page", async () => {
+    const { checks, pauses } = await runBatch([{ type: "extract" }]);
+    expect(checks).toEqual([]);
+    expect(pauses).toEqual([]);
+  });
+
+  it("pauses between actions only and tracks the last interaction", async () => {
+    const { executed, pauses } = await runBatch(
+      [PAGE_DOWN, PAGE_DOWN, PAGE_DOWN, { type: "extract" }],
+      "responded",
+    );
+    expect(executed.map(({ trackResponse }) => trackResponse)).toEqual([
+      false,
+      false,
+      true,
+      true,
+    ]);
+    expect(pauses.filter((milliseconds) => milliseconds === 180)).toHaveLength(3);
+  });
+});
+
 describe("Jev background loop integration", () => {
   it("returns to Jev after one successful LLM recovery batch with a fresh page and history", async () => {
     jevConfidence = 0.6;
@@ -1228,6 +1458,14 @@ describe("Jev background loop integration", () => {
       confidence: 0.99,
       status: 429,
       llmCalls: 3,
+      jevCalls: 3,
+      skipped: 0,
+    },
+    {
+      mode: "fast",
+      confidence: 0.99,
+      status: 401,
+      llmCalls: 3,
       jevCalls: 1,
       skipped: 0,
     },
@@ -1538,6 +1776,78 @@ describe("Jev runtime selection", () => {
     ).toHaveLength(1);
   });
 
+  it("returns to Jev after one temporary service error", async () => {
+    journeyLength = 3;
+    const original = mocks.transport.getMockImplementation()!;
+    let jevCalls = 0;
+    mocks.transport.mockImplementation(async (request: ModelHttpRequest) => {
+      if (!request.endpoint.includes("api.typesafe.ai"))
+        return llmActionResponse({ type: "click", elementId: "el-1" });
+      jevStatus = ++jevCalls === 1 ? 529 : 200;
+      return original(request);
+    });
+    await start("fast");
+    await waitForAnswer("Jev verified");
+    expect(requests("llm")).toHaveLength(1);
+    expect(navigationCount).toBe(3);
+  });
+
+  it("treats a click that unloaded the page as done and continues", async () => {
+    const original = mocks.sendTabMessage.getMockImplementation()!;
+    mocks.sendTabMessage.mockImplementation(async (tabId: number, message: { type: string; action?: AgentAction }) => {
+      const result = await original(tabId, message);
+      if (message.type === "CONTENT_EXECUTE")
+        throw new Error("The message channel closed before a response was received.");
+      return result;
+    });
+    await start("fast");
+    await waitForAnswer("Jev verified");
+    expect(navigationCount).toBe(1);
+    expect(requests("llm")).toHaveLength(0);
+  });
+
+  it("waits for a slow page instead of judging the old one again", async () => {
+    let polls = 0;
+    const get = chrome.tabs.get as unknown as ReturnType<typeof vi.fn>;
+    const original = mocks.sendTabMessage.getMockImplementation()!;
+    mocks.sendTabMessage.mockImplementation(async (tabId: number, message: { type: string; action?: AgentAction }) => {
+      if (message.type !== "CONTENT_EXECUTE") return original(tabId, message);
+      const before = observation();
+      get.mockImplementation(async () => {
+        if (++polls < 3) return { ...tab, status: "loading" };
+        tab.url = "https://example.test/docs/setup";
+        return { ...tab };
+      });
+      return { ok: true, message: "Clicked", observation: before };
+    });
+    await start("fast");
+    await waitForAnswer("Jev verified");
+    expect(requests("jev")).toHaveLength(2);
+    expect(mocks.sendTabMessage.mock.calls.filter(([, message]) => message.type === "CONTENT_EXECUTE")).toHaveLength(1);
+  });
+
+  it("hands over instead of ending the task when an action was never executed", async () => {
+    const original = mocks.sendTabMessage.getMockImplementation()!;
+    mocks.sendTabMessage.mockImplementation(async (tabId: number, message: { type: string; action?: AgentAction }) =>
+      message.type === "CONTENT_EXECUTE" && message.action?.type === "click"
+        ? { ok: false, recoverable: true, notExecuted: true, message: "The selected target is covered." }
+        : original(tabId, message));
+    await start("fast");
+    await waitForAnswer("Jev verified");
+    expect(requests("llm")[0].body).toContain("nothing was changed: The selected target is covered.");
+  });
+
+  it("does not ask again after the user declines to send a form", async () => {
+    const original = mocks.sendTabMessage.getMockImplementation()!;
+    mocks.sendTabMessage.mockImplementation(async (tabId: number, message: { type: string; action?: AgentAction }) =>
+      message.type === "CONTENT_EXECUTE"
+        ? { ok: false, notExecuted: true, message: "Sending cancelled." }
+        : original(tabId, message));
+    await start("fast");
+    await waitForAnswer("Sending cancelled");
+    expect(mocks.sendTabMessage.mock.calls.filter(([, message]) => message.type === "CONTENT_EXECUTE")).toHaveLength(1);
+  });
+
   it("hands a confirmed unchanged Jev action loop to the LLM with its history", async () => {
     const original = mocks.sendTabMessage.getMockImplementation()!;
     mocks.sendTabMessage.mockImplementation(
@@ -1600,4 +1910,22 @@ describe("Jev runtime selection", () => {
       ),
     ).toHaveLength(0);
   });
+});
+
+describe("repeated actions that change nothing", () => {
+  const click = () => llmActionResponse({ type: "click", elementId: "el-1" });
+
+  it("warns the model, then ends the task", async () => {
+    mocks.transport.mockImplementation(async () => click());
+    await start("off");
+    await vi.waitFor(
+      () => expect((stored.byokAgentRunReports as RunReport[])[0].status).toBe("blocked"),
+      { timeout: 10_000 },
+    );
+    // The first click leaves the home page. The next four leave the page as it was,
+    // and the fifth request for the same click is not carried out.
+    expect(navigationCount).toBe(5);
+    expect(requests("llm")).toHaveLength(6);
+    expect(requests("llm").at(-1)!.body).toContain("Repeating them will end the task");
+  }, 15_000);
 });

@@ -842,6 +842,50 @@ describe("multimodal prompt logging", () => {
     expect(loggedJson).toContain("[image redacted]");
     expect(JSON.stringify(messages)).toContain("secretbase64");
   });
+
+  it.each<[string, Partial<AgentSettings>]>([
+    ["Chat Completions", {}],
+    ["Responses", { apiBaseUrl: "https://api.openai.com/v1" }],
+    [
+      "Anthropic",
+      { provider: "anthropic", apiBaseUrl: "https://api.anthropic.com/v1" },
+    ],
+  ])(
+    "sends image bytes in %s requests without printing them",
+    async (_api, overrides) => {
+      const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+      const transport = vi.fn().mockResolvedValue({
+        ok: false,
+        status: 401,
+        statusText: "Unauthorized",
+        responseText: "{}",
+      });
+      setModelRequestTransport(transport);
+
+      await captureOutcome(
+        requestAgentStep({ ...SETTINGS, ...overrides }, [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Inspect this screenshot" },
+              {
+                type: "image_url",
+                image_url: { url: "data:image/jpeg;base64,secretbase64" },
+              },
+            ],
+          },
+        ]),
+      );
+
+      expect(transport.mock.calls[0][0].body).toContain("secretbase64");
+      const requestLog = info.mock.calls.find(
+        ([label]) => label === "Request body JSON:",
+      );
+      expect(requestLog?.[1]).toContain("[image redacted]");
+      expect(requestLog?.[1]).toContain("Inspect this screenshot");
+      expect(JSON.stringify(info.mock.calls)).not.toContain("secretbase64");
+    },
+  );
 });
 
 describe("model request retries", () => {

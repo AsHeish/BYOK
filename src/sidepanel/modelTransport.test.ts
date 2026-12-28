@@ -3,6 +3,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MODEL_TRANSPORT_PORT_NAME } from "../shared/modelTransport";
 import { connectModelTransport } from "./modelTransport";
+import { readPdfPages } from "./pdfPages";
+
+vi.mock("./pdfPages", () => ({ readPdfPages: vi.fn() }));
 
 interface MockEvent<T extends (...args: never[]) => void> {
   addListener: ReturnType<typeof vi.fn>;
@@ -75,6 +78,46 @@ describe("side-panel model fetch host", () => {
       type: "MODEL_TRANSPORT_ERROR",
       requestId: "request-1",
     }));
+    disconnectTransport();
+  });
+
+  it("goes quiet after a stopped PDF read that never settles", async () => {
+    vi.mocked(readPdfPages).mockReturnValue(new Promise(() => undefined));
+    const disconnectTransport = connectModelTransport();
+    messages.emit({
+      type: "MODEL_TRANSPORT_READ_PDF",
+      requestId: "pdf-2",
+      dataUrl: "data:;base64,",
+      maxPages: 20,
+      maxChars: 500,
+    });
+    messages.emit({ type: "MODEL_TRANSPORT_CANCEL", requestId: "pdf-2" });
+    postMessage.mockClear();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(postMessage).not.toHaveBeenCalled();
+    disconnectTransport();
+  });
+
+  it("returns the pages of a PDF", async () => {
+    const pdf = { pageCount: 1, pages: ["Hello"] };
+    vi.mocked(readPdfPages).mockResolvedValue(pdf);
+    const disconnectTransport = connectModelTransport();
+
+    messages.emit({
+      type: "MODEL_TRANSPORT_READ_PDF",
+      requestId: "pdf-1",
+      dataUrl: "data:;base64,",
+      maxPages: 20,
+      maxChars: 500,
+    });
+
+    await vi.waitFor(() =>
+      expect(postMessage).toHaveBeenCalledWith({
+        type: "MODEL_TRANSPORT_PDF_RESULT",
+        requestId: "pdf-1",
+        pdf,
+      }),
+    );
     disconnectTransport();
   });
 });

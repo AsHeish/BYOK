@@ -73,6 +73,7 @@ export function buildAgentMessages(args: {
   downloads?: PromptDownloadInfo[];
   allowChatMode?: boolean;
   allowJevNavigation?: boolean;
+  autonomous?: boolean;
   maxActionsPerResponse?: number;
   observationTokenLimit?: number;
 }): ChatMessage[] {
@@ -93,6 +94,9 @@ export function buildAgentMessages(args: {
     formatAllowedResponseModes(Boolean(args.allowChatMode)),
     args.allowJevNavigation
       ? "Optional Jev navigation delegation: only with mode=browser, risk_level=low, and one navigate or open_tab action, you may add top-level navigationGoal (at most 500 characters) describing the NEXT public documentation/article link to find after this action. The extension may follow one same-origin public-content link before returning control to you. Delegate only an unambiguous read-only browsing goal, never form entry, account changes, transactions, downloads, or completion. Omit navigationGoal when the destination already contains the needed information or more reasoning is required."
+      : "",
+    args.autonomous
+      ? "Autonomous mode: the user is not available, and this overrides every instruction to use ask_user. Do not ask for confirmation or clarification; choose the most reasonable reading of the task and continue. Submit or send only what the task calls for. Never invent personal details, credentials, or payment details. When something only the user can supply is missing, finish all other work, mark that requirement blocked with a reason, and return done with outcome=partial."
       : "",
     `Step: ${args.step} of ${args.maxSteps}`,
     args.tabs?.length
@@ -234,6 +238,7 @@ export function buildAgentMessages(args: {
         "",
         "Allowed action schema:",
         "Return either action for one action or actions for an ordered batch. Do not include both unless actions is the intended plan.",
+        "For ask_user, put the question in text. When supported by the page, include up to three short answer options in suggestions (string array). Never invent personal details.",
         "Action type must be one of: click, multi_click, drag, multi_drag, upload_file, fill, type, select, press_key, summarize_page, read_page, inspect_screenshot, summarize_pdf, list_downloads, scroll, navigate, go_back, go_forward, reload, open_tab, switch_tab, close_tab, run_parallel, wait_for, extract, ask_user, done.",
         "Top-level requirements format: [{ text, optional expectedItemCount, optional items: [{ label }] }].",
         "Top-level requirementUpdates format: [{ requirementId, optional status, optional evidenceIds, optional blockedReason, optional expectedItemCount, optional addItems: [{ label }], optional itemUpdates: [{ itemId, status, optional evidenceIds, optional blockedReason }] }].",
