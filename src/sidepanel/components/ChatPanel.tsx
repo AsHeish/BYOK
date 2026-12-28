@@ -17,7 +17,6 @@ import {
   History as HistoryIcon,
   Globe,
   Image as ImageIcon,
-  Info,
   MessageSquarePlus,
   Paperclip,
   Pencil,
@@ -737,20 +736,6 @@ export function ChatPanel({
         }} />
       ) : null}
 
-      {jevActive ? (
-        <aside className="jev-chat-notice" role="note" aria-label="Jev capabilities">
-          <Info aria-hidden="true" />
-          <div>
-            <strong>{`Jev ${jevMode === "shadow" ? "Shadow" : "Fast"} + LLM`}</strong>
-            <p>
-              {jevMode === "shadow"
-                ? "Jev records action choices only; your LLM still performs all tasks."
-                : "Jev chooses browser actions. Your configured LLM supplies missing field text or handles unsupported tasks, including summaries and research answers."}
-            </p>
-          </div>
-        </aside>
-      ) : null}
-
       <div className="chat-composer">
         {isDraggingOver ? (
           <div className="composer-drop-overlay" role="status">
@@ -953,7 +938,7 @@ export function ChatPanel({
                 if (id === "settings") onOpenSettings?.();
                 else void onChooseProfile?.(id).catch(error => setDropNotice(String(error)));
               }}>
-              <option value="" disabled>{jevActive ? "LLM: " : "Model: "}{model || "none"}</option>
+              <option value="" disabled>Model: {jevActive ? (jevMode === "shadow" ? "Jev (shadow) + " : "Jev + ") : ""}{model || "none"}</option>
               {profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name} ({profile.model})</option>)}
               <option value="settings">Manage models…</option>
             </select>

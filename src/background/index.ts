@@ -1100,11 +1100,15 @@ async function startTask(
       );
       queueRunReportSave(session.run);
 
-      if (
-        loopResult.shouldStop ||
-        (!loopResult.ok && !loopResult.recoverable) ||
-        isStopped(taskId)
-      ) {
+      if (loopResult.shouldStop || isStopped(taskId)) {
+        break;
+      }
+      if (!loopResult.ok && !loopResult.recoverable) {
+        const message = `The task stopped because an action failed: ${loopResult.message}`;
+        finishRun(session, "failed", message);
+        const { activeTabId, instruction, run } = session;
+        interrupted = { taskId, activeTabId, instruction, run };
+        appendChatMessage("assistant", message, "error", taskId);
         break;
       }
 

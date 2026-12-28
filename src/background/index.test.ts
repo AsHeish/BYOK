@@ -496,6 +496,24 @@ describe("continuing an unfinished task", () => {
     expect(prompts().at(-1)).toContain("Resuming an unfinished task");
   });
 
+  it("reports a failed action instead of the step limit", async () => {
+    mocks.transport.mockImplementation(async () =>
+      llmActionResponse({ type: "press_key", key: "PageDown" }),
+    );
+    mocks.sendTabMessage.mockImplementation(
+      async (_tabId: number, message: { type: string }) =>
+        message.type === "CONTENT_EXECUTE"
+          ? { ok: false, message: "The page refused the key." }
+          : observation(),
+    );
+    await start("off");
+    await vi.waitFor(() => {
+      const [report] = stored.byokAgentRunReports as RunReport[];
+      expect(report.status).toBe("failed");
+      expect(report.failureReason).toContain("The page refused the key.");
+    });
+  });
+
   it("starts afresh for a run it does not remember", async () => {
     mocks.transport.mockImplementation(async () => llmActionResponse({ type: "ask_user", text: "Fresh start" }));
     await start("off");

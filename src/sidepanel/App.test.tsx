@@ -71,7 +71,7 @@ describe("task configuration snapshot", () => {
     ]);
     await act(async () => button("Fast").click());
     await act(async () => button("Chat").click());
-    expect(container.querySelector('[aria-label="Jev capabilities"]')?.textContent).toContain("Jev Fast + LLM");
+    expect(container.querySelector('[aria-label="Model connection"]')?.textContent).toContain("Model: Jev + ");
     const input = container.querySelector("textarea")!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Find the installation guide");

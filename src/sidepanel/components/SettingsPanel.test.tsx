@@ -338,3 +338,33 @@ describe("Jev settings", () => {
     expect(markup).toContain("$0.1000");
   });
 });
+
+describe("connection fields", () => {
+  const connected: AgentSettings = { ...DEFAULT_SETTINGS, apiKey: "llm-key" };
+  const section = () => providerSelect().closest("details");
+
+  it("sit under Model and limits, closed while the connection works", async () => {
+    await renderSettings(connected);
+    expect(section()?.querySelector("summary")?.textContent).toContain("Model and limits");
+    expect(section()?.textContent).toContain("API key");
+    expect(section()?.open).toBe(false);
+  });
+
+  it("open by themselves when the key is missing", async () => {
+    await renderSettings();
+    expect(section()?.open).toBe(true);
+    expect(section()?.parentElement?.closest("details")?.open).toBe(true);
+  });
+
+  it("open by themselves when the connection test fails", async () => {
+    const { testConnection } = await renderSettings(connected);
+    testConnection.mockRejectedValueOnce(new Error("HTTP 401"));
+    await act(async () => button("Test Connection").click());
+    expect(section()?.open).toBe(true);
+  });
+
+  it("stay at the top during first-run setup", async () => {
+    await act(async () => root.render(<SettingsPanel setup settings={DEFAULT_SETTINGS} onChange={vi.fn()} onSave={vi.fn()} onTestConnection={vi.fn()} />));
+    expect(section()).toBeNull();
+  });
+});

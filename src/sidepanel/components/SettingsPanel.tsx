@@ -79,6 +79,8 @@ export function SettingsPanel({
   const [jevNotice, setJevNotice] = useState<string | undefined>();
   const [testingConnection, setTestingConnection] = useState(false);
   const [connectionFailed, setConnectionFailed] = useState(false);
+  const advancedRef = useRef<HTMLDetailsElement>(null);
+  const modelSectionRef = useRef<HTMLDetailsElement>(null);
   const [importingProfiles, setImportingProfiles] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [availableModels, setAvailableModels] = useState<string[]>([]);
@@ -298,6 +300,14 @@ export function SettingsPanel({
   const speed = SPEED_PRESETS.find((preset) =>
     settings.maxSteps === preset.maxSteps && settings.maxActionsPerResponse === preset.maxActionsPerResponse &&
     settings.observationTokenLimit === preset.observationTokenLimit && !!settings.disableThinking === preset.disableThinking);
+  // Only opens the section, so it does not close while a key is being typed.
+  const needsConnection = !setup && (connectionFailed || !hasRequiredCredentials(settings));
+  useEffect(() => {
+    if (!needsConnection) return;
+    for (const section of [advancedRef.current, modelSectionRef.current]) {
+      if (section) section.open = true;
+    }
+  }, [needsConnection]);
   const isCustomOrLocal =
     settings.provider === "custom" ||
     settings.provider === "ollama" ||
@@ -308,6 +318,71 @@ export function SettingsPanel({
       : settings.jev?.mode === "shadow"
         ? "Shadow"
         : "Off";
+
+  // First-run setup shows these at the top. Later they are under Model and limits.
+  const connectionFields = (
+    <>
+      <label>
+        Provider
+        <select
+          value={settings.provider}
+          onChange={(event) => updateProvider(event.target.value as Provider)}
+        >
+          <option value="openai">OpenAI</option>
+          <option value="anthropic">Anthropic (Claude)</option>
+          <option value="gemini">Google Gemini</option>
+          <option value="groq">Groq</option>
+          <option value="ollama">Ollama (Local)</option>
+          <option value="lmstudio">LM Studio (Local)</option>
+          <option value="custom">Custom OpenAI-compatible</option>
+        </select>
+      </label>
+
+      {isCustomOrLocal || !setup ? (
+        <label>
+          {jevSelected ? "LLM API base URL" : "API base URL"}
+          <input
+            value={settings.apiBaseUrl}
+            onChange={(event) =>
+              onChange({ ...settings, apiBaseUrl: event.target.value })
+            }
+            placeholder={PROVIDER_DEFAULT_BASE_URLS[settings.provider] || "https://api.openai.com/v1"}
+            spellCheck={false}
+          />
+        </label>
+      ) : null}
+
+      <label>
+        {jevSelected ? "LLM API key" : "API key"}
+        {isProviderKeyOptional(settings) ? " (optional)" : ""}
+        <input
+          value={settings.apiKey}
+          onChange={(event) =>
+            onChange({ ...settings, apiKey: event.target.value })
+          }
+          placeholder={
+            settings.provider === "anthropic"
+              ? "sk-ant-..."
+              : settings.provider === "groq"
+                ? "gsk_..."
+                : isProviderKeyOptional(settings)
+                  ? "Optional for localhost"
+                  : "sk-..."
+          }
+          type="password"
+          spellCheck={false}
+          onKeyDown={(event) => {
+            if (setup && canConnect && event.key === "Enter") void handleTestConnection(undefined, true);
+          }}
+        />
+      </label>
+      {keyPage ? (
+        <p className="storage-note">
+          No key yet? <a href={keyPage.url} target="_blank" rel="noreferrer">Get one from {keyPage.name}</a>
+        </p>
+      ) : null}
+    </>
+  );
 
   return (
     <section className="panel settings-panel" aria-label="Settings">
@@ -334,65 +409,7 @@ export function SettingsPanel({
 
       <div className="settings-card">
         <div className="field-grid">
-          <label>
-            Provider
-            <select
-              value={settings.provider}
-              onChange={(event) => updateProvider(event.target.value as Provider)}
-            >
-              <option value="openai">OpenAI</option>
-              <option value="anthropic">Anthropic (Claude)</option>
-              <option value="gemini">Google Gemini</option>
-              <option value="groq">Groq</option>
-              <option value="ollama">Ollama (Local)</option>
-              <option value="lmstudio">LM Studio (Local)</option>
-              <option value="custom">Custom OpenAI-compatible</option>
-            </select>
-          </label>
-
-          {isCustomOrLocal ? (
-            <label>
-              {jevSelected ? "LLM API base URL" : "API base URL"}
-              <input
-                value={settings.apiBaseUrl}
-                onChange={(event) =>
-                  onChange({ ...settings, apiBaseUrl: event.target.value })
-                }
-                placeholder={PROVIDER_DEFAULT_BASE_URLS[settings.provider] || "https://api.openai.com/v1"}
-                spellCheck={false}
-              />
-            </label>
-          ) : null}
-
-          <label>
-            {jevSelected ? "LLM API key" : "API key"}
-            {isProviderKeyOptional(settings) ? " (optional)" : ""}
-            <input
-              value={settings.apiKey}
-              onChange={(event) =>
-                onChange({ ...settings, apiKey: event.target.value })
-              }
-              placeholder={
-                settings.provider === "anthropic"
-                  ? "sk-ant-..."
-                  : settings.provider === "groq"
-                    ? "gsk_..."
-                    : isProviderKeyOptional(settings)
-                      ? "Optional for localhost"
-                      : "sk-..."
-              }
-              type="password"
-              spellCheck={false}
-              onKeyDown={(event) => {
-                if (setup && canConnect && event.key === "Enter") void handleTestConnection(undefined, true);
-              }}
-            />
-          </label>
-          {keyPage ? (
-            <p className="storage-note">
-              No key yet? <a href={keyPage.url} target="_blank" rel="noreferrer">Get one from {keyPage.name}</a>
-            </p>
-          ) : null}
+          {setup ? connectionFields : null}
 
           <div className="model-field-row" hidden={setup && settings.provider !== "custom" && !!settings.model && !profileNotice}>
             <label className="model-field-label">
@@ -502,7 +519,7 @@ export function SettingsPanel({
           onChange={event => onChange({ ...settings, saveRunHistory: event.target.checked })} />
           Save run reports on this computer</label>
       </fieldset>
-      <details className="advanced"><summary>Advanced</summary>
+      <details className="advanced" ref={advancedRef}><summary>Advanced</summary>
         <ChatSuggestions hasMessages={false} running={false} onSelect={() => {}} />
       <details className="settings-accordion">
         <summary>
@@ -579,7 +596,7 @@ export function SettingsPanel({
         </div>
       </details>
 
-      <details className="settings-accordion">
+      <details className="settings-accordion" ref={modelSectionRef}>
         <summary>
           <span className="accordion-title">
             <SlidersHorizontal aria-hidden="true" />
@@ -591,19 +608,7 @@ export function SettingsPanel({
           </span>
         </summary>
         <div className="settings-accordion-body">
-          {!isCustomOrLocal ? (
-            <label>
-              {jevSelected ? "LLM API base URL" : "API base URL"}
-              <input
-                value={settings.apiBaseUrl}
-                onChange={(event) =>
-                  onChange({ ...settings, apiBaseUrl: event.target.value })
-                }
-                placeholder={PROVIDER_DEFAULT_BASE_URLS[settings.provider] || "https://api.openai.com/v1"}
-                spellCheck={false}
-              />
-            </label>
-          ) : null}
+          {connectionFields}
 
           <label title="Optional stronger model for summaries, chat answers, completion verification, and visual inspection.">
             Synthesis &amp; vision model

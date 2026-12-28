@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --canvas: #eef3f1;
   --canvas-grid: rgb(15 118 86 / 7%);
   --surface: #ffffff;
@@ -31,6 +32,7 @@
 }
 
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --canvas: #020a07;
   --canvas-grid: rgb(66 207 151 / 8%);
   --surface: #07120f;
@@ -55,6 +57,12 @@
   --danger-soft: #35151d;
   --shadow: 0 14px 34px rgb(0 0 0 / 34%);
   --shadow-soft: 0 3px 12px rgb(0 0 0 / 24%);
+}
+
+/* The browser draws open dropdowns itself, so options need their own colors. */
+option {
+  background: var(--surface);
+  color: var(--text);
 }
 
 * {
@@ -2777,39 +2785,6 @@ textarea:focus {
   padding: 8px 8px 2px;
 }
 
-.jev-chat-notice {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: flex-start;
-  gap: 8px;
-  min-width: 0;
-  padding: 8px 4px;
-  border-top: 1px solid var(--border);
-  color: var(--text-subtle);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.jev-chat-notice > svg {
-  width: 15px;
-  height: 15px;
-  flex: 0 0 15px;
-  color: var(--accent);
-}
-
-.jev-chat-notice > div {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.jev-chat-notice strong {
-  color: var(--text);
-}
-
-.jev-chat-notice p {
-  margin: 3px 0 0;
-}
-
 .jev-decision-inspector dl {
   margin: 10px 0 0;
 }
@@ -4106,14 +4081,6 @@ textarea:focus {
 .app-shell {
   gap: 8px;
   padding: 10px;
-  background: var(--surface);
-}
-.app-shell .topbar {
-  padding: 0 2px 8px;
-  border: 0;
-  border-bottom: 1px solid var(--border);
-  border-radius: 0;
-  box-shadow: none;
 }
 .brand-line h1 { font-size: 14px; }
 .task-log summary, .advanced > summary {
@@ -4129,9 +4096,7 @@ textarea:focus {
 .app-shell .view-scroll.chat-view {
   display: flex;
   flex-direction: column;
-  border: 0;
-  box-shadow: none;
-  border-radius: 0;
+  padding: 10px 12px;
 }
 .chat-view .chat-workspace { padding: 0; }
 .chat-view .thread-select {
@@ -4145,14 +4110,14 @@ textarea:focus {
 .chat-view .chat-thread > .chat-suggestions { margin-bottom: auto; }
 .chat-view .welcome-row strong { font-size: 19px; line-height: 1.35; }
 .chat-view .chat-avatar { display: none; }
-.chat-view .assistant-bubble { background: transparent; border: 0; box-shadow: none; }
+.chat-view .welcome-row .assistant-bubble { background: transparent; border: 0; box-shadow: none; }
 .review {
-  border: 1px solid #d8b439;
+  border: 1px solid color-mix(in srgb, var(--warning) 48%, var(--border));
   border-radius: 12px;
-  background: color-mix(in srgb, #ffda38 18%, var(--surface));
+  background: var(--warning-soft);
   color: var(--text);
 }
-.step-dot, .worker-pill.is-running .worker-pill-dot { background: #ffd23c; }
+.step-dot { background: var(--accent); }
 .task-log, .review {
   flex: 0 1 auto;
   min-height: 32px;
@@ -4222,7 +4187,7 @@ textarea:focus {
   font-size: 12px;
   text-overflow: ellipsis;
 }
-.task-summary summary { cursor: pointer; }
+.task-summary summary, .run-findings summary { padding: 5px 0; cursor: pointer; }
 .task-summary ol { padding-left: 20px; overflow-wrap: anywhere; }
 
 .review { overflow-wrap: anywhere; white-space: pre-wrap; padding-bottom: 0; }
@@ -4235,44 +4200,12 @@ textarea:focus {
 .chat-view .chat-thread { scroll-padding-bottom: 12px; }
 .history-panel .past-thread { flex-shrink: 0; }
 
-:root {
-  --canvas: #e9edf1;
-  --surface-raised: #f3f5f8;
-  --surface-soft: #edf1f5;
-  --field: #fff;
-  --text: #17212b;
-  --text-muted: #546270;
-  --text-subtle: #435260;
-  --border: #d6dde4;
-  --border-strong: #adb9c5;
-  --accent: #24374a;
-  --accent-hover: #364f68;
-  --accent-soft: #e6eef6;
-  --accent-contrast: #fff;
-}
-:root[data-theme="dark"] {
-  --canvas: #0f151b;
-  --surface: #18212a;
-  --surface-raised: #212c37;
-  --surface-soft: #25313c;
-  --field: #141d26;
-  --text: #e8edf2;
-  --text-muted: #a0aebb;
-  --text-subtle: #c0cdd8;
-  --border: #34414f;
-  --border-strong: #506174;
-  --accent: #deebf7;
-  --accent-hover: #fff;
-  --accent-soft: #304253;
-  --accent-contrast: #101820;
-}
 .app-shell [hidden] { display: none !important; }
-.app-shell .primary-button, .chat-view .chat-composer .send-action {
+.app-shell .primary-button {
   background: var(--accent);
   color: var(--accent-contrast);
   border-color: var(--accent);
 }
-.chat-view .chat-composer .send-action:disabled { opacity: .5; }
 .chat-view .chat-composer { overflow: visible; }
 .attach-menu { position: relative; }
 .attach-menu summary {
@@ -4414,13 +4347,11 @@ textarea:focus {
   height: 9px;
   flex: none;
   border-radius: 50%;
-  box-shadow: 0 0 0 1px #a88410;
   animation: waiting-pulse 1.4s ease-in-out infinite;
 }
 
 /* Results, errors and answers */
 .chat-view .assistant-row .chat-message-footer:not(:has(button, .chat-response-time)) { display: none; }
-.chat-view .assistant-bubble { padding-inline: 4px; }
 .chat-view .question-message .assistant-bubble { font-weight: 650; }
 .chat-view .assistant-bubble.error-bubble {
   padding: 10px 12px;
@@ -4480,7 +4411,7 @@ textarea:focus {
 .profile-notice.is-error { color: var(--danger); }
 .settings-panel label { font-size: 12px; }
 .app-shell .primary-button, .app-shell .secondary-button, .app-shell .danger-button { font-size: 12px; box-shadow: none; }
-.run-report-header .past-thread { padding: 0; border: 0; background: transparent; font-size: 14px; font-weight: 700; }
+.run-report-header .past-thread { padding: 3px 0; border: 0; background: transparent; font-size: 14px; font-weight: 700; }
 .run-report-header .past-thread:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 3px; }
 .run-report-meta { color: var(--text-muted); font-size: 12px; }
 .run-report-header time { font-size: 12px; }

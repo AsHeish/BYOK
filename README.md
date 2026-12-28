@@ -91,6 +91,8 @@ The side-panel settings support:
 - `saveRunHistory`: stores sanitized run reports locally; screenshots, uploaded files, form values, and API keys are never included in reports.
 - Named AI profiles: test the current connection, save new profiles, apply or update a selected profile, and delete profiles from Settings. Profiles can be exported and imported as versioned JSON. Exports include API keys in plaintext; imported name conflicts are retained as renamed copies such as `Work (imported)`. Profiles do not store Jev settings.
 
+The provider, base URL, and API key are under **Settings > Advanced > Model and limits**, which opens by itself when the key is missing or a connection test fails.
+
 On first use, when no model is connected, the side panel opens a short setup instead of the chat. **Test and connect** checks the connection, saves the settings, and opens the chat.
 
 Settings changes are saved automatically after a short pause, and the header shows whether they are saved. **Save** persists them at once, returns to the chat, and also updates the selected profile. Settings preselects the profile whose provider, URL, and key match the current connection; when none clearly matches, no profile is selected and Save leaves all profiles unchanged. The profile can also be switched beside the message box.

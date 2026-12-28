@@ -19,33 +19,21 @@ function renderChat(jevMode?: JevSettings["mode"], hasJevKey = true, disabled = 
   />);
 }
 
-describe("Jev chat capabilities", () => {
-  it.each([undefined, "off"] as const)("omits the notice when Jev is %s", (mode) => {
+describe("Jev in the chat", () => {
+  it.each([undefined, "off"] as const)("labels the model plainly when Jev is %s", (mode) => {
     const markup = renderChat(mode);
-    expect(markup).not.toContain('aria-label="Jev capabilities"');
     expect(markup).toContain("Model:");
   });
 
-  it("explains the limited fast path while still identifying the LLM", () => {
-    const markup = renderChat("fast");
-    expect(markup).toContain('aria-label="Jev capabilities"');
-    expect(markup).toContain("Jev Fast + LLM");
-    expect(markup).toContain("Jev chooses browser actions");
-    expect(markup).toContain("supplies missing field text");
-    expect(markup).toContain("LLM:");
-    expect(markup).toContain("planner-model");
-  });
-
-  it("does not describe shadow decisions as executed actions", () => {
-    const markup = renderChat("shadow");
-    expect(markup).toContain("Jev Shadow + LLM");
-    expect(markup).toContain("records action choices only");
-    expect(markup).toContain("LLM still performs all tasks");
+  it.each([["fast", "Jev + "], ["shadow", "Jev (shadow) + "]] as const)("names Jev beside the model in %s mode", (mode, label) => {
+    const markup = renderChat(mode);
+    expect(markup).not.toContain('role="note"');
+    expect(markup.replaceAll("<!-- -->", "")).toContain(`Model: ${label}planner-model`);
   });
 
   it("treats a mode without a Jev key as LLM-only", () => {
     const markup = renderChat("fast", false, true);
-    expect(markup).not.toContain('aria-label="Jev capabilities"');
+    expect(markup).not.toContain("Jev + ");
     expect(markup).toContain("Model:");
     expect(markup).toContain("Add an API key in Settings.");
     expect(markup).not.toContain("Jev cannot run alone");
