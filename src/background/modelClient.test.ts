@@ -524,6 +524,37 @@ describe("OpenAI Responses API", () => {
     },
   );
 
+  it("switches to Responses when Chat Completions rejects the model, and remembers it", async () => {
+    const settings = {
+      ...SETTINGS,
+      apiBaseUrl: "https://switching.example/v1",
+      model: "responses-only-model",
+    };
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        statusText: "Bad Request",
+        responseText: JSON.stringify({
+          error: {
+            message:
+              'model "responses-only-model" is not accessible via the /chat/completions endpoint',
+          },
+        }),
+      })
+      .mockImplementation(async () => responsesResponse(DONE_JSON));
+    setModelRequestTransport(transport);
+    await requestAgentStep(settings, MESSAGES);
+    const result = await requestAgentStep(settings, MESSAGES);
+    expect(transport.mock.calls.map(([request]) => request.endpoint)).toEqual([
+      "https://switching.example/v1/chat/completions",
+      "https://switching.example/v1/responses",
+      "https://switching.example/v1/responses",
+    ]);
+    expect(result.response.actions?.[0]?.type).toBe("done");
+  });
+
   it.each([
     ["https://api.openai.com/v1/chat/completions", "messages"],
     ["http://localhost:8000/v1/responses", "input"],
