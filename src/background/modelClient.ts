@@ -778,7 +778,43 @@ export async function requestStreamingText(
   }
 }
 
-async function postModelRequest(args: {
+// Gateways differ in which models each OpenAI-compatible API serves, so a rejection
+// naming the endpoint is retried on the other one, and the one that works is remembered.
+const WRONG_API_ERROR =
+  /not (?:accessible|supported|available) (?:via|through|on|in|with|by) (?:the )?\S*(?:chat\/completions|responses)|only (?:supported|available) (?:in|via|on) (?:the )?\S*(?:chat\/completions|responses)|unsupported_api_for_model|not a chat model/i;
+const learnedModelApis = new Map<string, OpenAiApi>();
+
+function modelApiKey(settings: AgentSettings): string {
+  return `${settings.apiBaseUrl.replace(/\/+$/, "")}\n${settings.model}`;
+}
+
+async function postModelRequest(
+  args: Parameters<typeof sendModelRequest>[0],
+): Promise<ModelHttpResponse> {
+  const result = await sendModelRequest(args);
+  const { api } = args.endpoint;
+  if (
+    result.ok ||
+    api === "anthropic" ||
+    ![400, 404].includes(result.status) ||
+    !WRONG_API_ERROR.test(result.responseText)
+  )
+    return result;
+
+  const other: OpenAiApi = api === "chat" ? "responses" : "chat";
+  const url = new URL(args.endpoint.url);
+  url.pathname = url.pathname.replace(
+    /\/(?:chat\/completions|responses)$/,
+    other === "chat" ? "/chat/completions" : "/responses",
+  );
+  // Updated in place: callers parse the response according to endpoint.api.
+  Object.assign(args.endpoint, { url: url.toString(), api: other });
+  const retried = await sendModelRequest(args);
+  if (retried.ok) learnedModelApis.set(modelApiKey(args.settings), other);
+  return retried;
+}
+
+async function sendModelRequest(args: {
   endpoint: ModelEndpoint;
   settings: AgentSettings;
   messages: ChatMessage[];
@@ -1418,7 +1454,8 @@ function buildModelEndpoint(settings: AgentSettings): ModelEndpoint {
     };
   }
 
-  const api = resolveModelApi(settings);
+  const api =
+    learnedModelApis.get(modelApiKey(settings)) ?? resolveModelApi(settings);
   const basePath = parsed.pathname
     .replace(/\/+$/, "")
     .replace(/\/(?:chat\/completions|responses)$/, "");
