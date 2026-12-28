@@ -31,6 +31,7 @@ const ALLOWED_WORKER_ACTION_TYPES = new Set<AgentActionType>([
   "type",
   "select",
   "press_key",
+  "hover",
   "summarize_page",
   "read_page",
   "scroll",
@@ -52,6 +53,7 @@ const GUARDED_WORKER_ACTION_TYPES = new Set<AgentActionType>([
   "type",
   "select",
   "press_key",
+  "hover",
   "scroll",
   "navigate",
 ]);

@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { parseElementId } from "../../shared/frames";
 import type { AgentLogEntry } from "../../shared/types";
 import { Markdown } from "./Markdown";
 
@@ -60,6 +61,7 @@ function formatTime(timestamp: number): string {
 
 export function showOnPage({ target }: AgentLogEntry): void {
   if (!target) return;
-  const { tabId, elementId, fingerprint } = target;
-  void chrome.tabs.sendMessage(tabId, { type: "CONTENT_HIGHLIGHT", elementId, fingerprint }, { frameId: 0 }).catch(() => undefined);
+  const { tabId, fingerprint } = target;
+  const { frameId, elementId } = parseElementId(target.elementId);
+  void chrome.tabs.sendMessage(tabId, { type: "CONTENT_HIGHLIGHT", elementId, fingerprint }, { frameId }).catch(() => undefined);
 }

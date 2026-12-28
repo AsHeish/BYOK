@@ -1,3 +1,5 @@
+import type { AgentKey } from "./keys";
+
 export type Provider =
   | "openai"
   | "anthropic"
@@ -52,6 +54,8 @@ export interface AgentSettings {
   autonomous?: boolean;
   askBeforeSending?: boolean;
   highlightActions?: boolean;
+  // Sends real mouse and keyboard input through the browser's debugger connection.
+  trustedInput?: boolean;
   saveRunHistory: boolean;
   theme: "light" | "dark";
   jev?: JevSettings;
@@ -91,6 +95,8 @@ export type AgentActionType =
   | "type"
   | "select"
   | "press_key"
+  | "hover"
+  | "click_at"
   | "summarize_page"
   | "read_page"
   | "inspect_screenshot"
@@ -153,6 +159,15 @@ export interface AgentActionGuard {
   targets: Record<string, string>;
 }
 
+// What the content script asks the background to send as real browser input.
+export type TrustedInput =
+  | { kind: "click" | "hover"; x: number; y: number }
+  | { kind: "key"; key: AgentKey }
+  | { kind: "text"; text: string };
+
+// What an action in a cross-origin frame is checked against.
+export type FrameGuardState = Pick<AgentActionGuard, "documentId" | "formState" | "url">;
+
 export interface AgentAction {
   suggestions?: string[];
   type: AgentActionType;
@@ -165,7 +180,14 @@ export interface AgentAction {
   downloadId?: number;
   maxItems?: number;
   text?: string;
-  key?: "Tab" | "Shift+Tab" | "PageUp" | "PageDown";
+  key?: AgentKey;
+  // For fill and type: overwrite the current value instead of preserving it.
+  replace?: boolean;
+  // For click and multi_click on a checkbox or switch: the wanted state.
+  checked?: boolean;
+  // For click_at: a position in the latest screenshot, from 0 to 1000 on each axis.
+  x?: number;
+  y?: number;
   url?: string;
   tabAlias?: string;
   parallelTasks?: ParallelWorkerSpec[];
@@ -356,6 +378,7 @@ export interface DomElementInfo {
 }
 
 export interface PageObservation {
+  frameGuards?: Record<number, FrameGuardState>;
   documentId?: string;
   formState?: string;
   isLoading?: boolean;
@@ -435,6 +458,7 @@ export interface StagedUploadFile {
 }
 
 export interface ContentActionResult {
+  trustedInput?: TrustedInput;
   ok: boolean;
   message: string;
   recoverable?: boolean;
@@ -593,7 +617,7 @@ export type BackgroundToSidePanelMessage =
 export type BackgroundToContentMessage =
   | { type: "CONTENT_HIGHLIGHT"; elementId: string; fingerprint: string }
   | { type: "CONTENT_OBSERVE"; observationTokenLimit?: number }
-  | { type: "CONTENT_EXECUTE"; highlight?: boolean; askBeforeSending?: boolean; action: AgentAction; trackResponse?: boolean }
+  | { type: "CONTENT_EXECUTE"; trusted?: boolean; highlight?: boolean; askBeforeSending?: boolean; action: AgentAction; trackResponse?: boolean }
   | { type: "CONTENT_READ_PAGE" }
   | { type: "CONTENT_GET_SELECTION" }
   | { type: "CONTENT_CHECK_WAIT"; request: ContentWaitCheckRequest };

@@ -70,7 +70,9 @@ export function buildJevActionSpace(observation: PageObservation, goal: string, 
         descriptions.select[id] = `${label.slice(0, 160)} -> ${option.slice(0, 160)}`;
       }
     } else {
-      targets.click[element.id] = { type: "click", elementId: element.id };
+      // Jev picks a ticked box only to untick it.
+      targets.click[element.id] = { type: "click", elementId: element.id,
+        ...(element.type === "checkbox" && element.checkedState === "checked" ? { checked: false } : {}) };
       descriptions.click[element.id] = `${label}; checked=${element.checkedState || "n/a"}; expanded=${element.isExpanded ?? "n/a"}`;
       if (editable && !element.isReadOnly && !element.value?.trim() && (allowTextHelper || Object.keys(values).length)) {
         targets.fill[element.id] = { type: "fill", elementId: element.id };

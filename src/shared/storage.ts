@@ -172,6 +172,7 @@ export async function loadSettings(): Promise<AgentSettings> {
     autonomous: raw?.autonomous === true,
     askBeforeSending: raw?.askBeforeSending !== false,
     highlightActions: raw?.highlightActions !== false,
+    trustedInput: raw?.trustedInput === true,
     saveRunHistory: raw?.saveRunHistory !== false,
     theme:
       raw?.theme === "light" || raw?.theme === "dark"

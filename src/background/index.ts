@@ -24,7 +24,10 @@ import {
   type ChatMessage,
   type ModelRequestNotice,
 } from "./modelClient";
+import { addEmbeddedFrames, addFrameDocuments, listEmbeddedFrames } from "./frames";
 import { createLoopGuard } from "./loopGuard";
+import { attachTrustedInput, detachTrustedInput, registerTrustedInput, sendTrustedInput } from "./trustedInput";
+import { getActionFrameId, parseElementId, toFrameLocalAction } from "../shared/frames";
 import {
   registerModelTransportBroker,
   requestModelThroughSidePanel,
@@ -144,6 +147,7 @@ interface RunningSession {
   visionDisabled?: boolean;
   consecutiveFailedSteps: number;
   refusedQuestions?: number;
+  trustedInputUnavailable?: boolean;
   autoScreenshots: number;
   nextTabNumber: number;
   stopped: boolean;
@@ -223,6 +227,7 @@ const MAX_WAIT_TIMEOUT_MS = 15_000;
 const WAIT_POLL_INTERVAL_MS = 200;
 const DOM_STABLE_SAMPLE_COUNT = 3;
 const POST_WAIT_DELAY_MS = 450;
+const TRUSTED_INPUT_DELAY_MS = 120;
 const STUCK_STEPS_BEFORE_SCREENSHOT = 2;
 const MAX_AUTO_SCREENSHOTS_PER_RUN = 3;
 const MAX_COMPLETION_CHECK_ATTEMPTS = 2;
@@ -367,6 +372,12 @@ chrome.runtime.onMessage.addListener(
     return true;
   },
 );
+
+registerTrustedInput(() => {
+  if (!runningSession) return;
+  runningSession.trustedInputUnavailable = true;
+  appendLog("info", "Real input was turned off in the browser. This task continues with simulated input.");
+});
 
 chrome.tabs.onCreated.addListener((tab) => {
   const adoption = adoptTabOpenedByAgent(tab).catch((error: unknown) => {
@@ -1060,6 +1071,7 @@ async function startTask(
         modelResponse,
         task: submittedTask,
         observation,
+        screenshotShown: Boolean(screenshotContext) && !session.visionDisabled,
       });
       if (!safety.allowed) {
         if (safety.recoverable) {
@@ -1113,6 +1125,11 @@ async function startTask(
       }
 
       await settleAfterActions(session, plannedActions, taskId);
+
+      // The page data may not show what a click by position did, for example on a canvas.
+      if (plannedActions.some((action) => action.type === "click_at") && !session.pendingScreenshot) {
+        await captureScreenshotForSession(session).catch(() => undefined);
+      }
 
       if (await attachScreenshotWhenStuck(session, !loopResult.ok)) {
         previousResult = `${previousResult}\n${STUCK_SCREENSHOT_NOTE}`;
@@ -1216,6 +1233,7 @@ async function startTask(
     if (runningSession?.taskId === taskId) {
         runningSession.parallelWorkers = [];
         emitWorkers([]);
+      await detachTrustedInput();
       await persistRunReport(runningSession.run);
       runningSession = undefined;
       emitStatus();
@@ -1760,6 +1778,8 @@ async function handlePlannedActions(
         "type",
         "select",
         "press_key",
+        "hover",
+        "click_at",
         "scroll",
         "navigate",
       ].includes(action.type)
@@ -2132,13 +2152,19 @@ async function observePage(tabId: number): Promise<PageObservation> {
       DEFAULT_SETTINGS.observationTokenLimit!,
     ),
   };
+  const observe = async () =>
+    addEmbeddedFrames(
+      tabId,
+      await sendTabMessage<PageObservation>(tabId, message),
+      message.observationTokenLimit,
+    );
   try {
-    return await sendTabMessage<PageObservation>(tabId, message);
+    return await observe();
   } catch (firstError) {
     try {
       await tryInjectContentScript(tabId);
       await sleep(250);
-      return await sendTabMessage<PageObservation>(tabId, message);
+      return await observe();
     } catch {
       throw new Error(
         `Could not read this page. It may be a browser page, protected store page, PDF, or missing host permission. ${getErrorMessage(
@@ -2150,17 +2176,20 @@ async function observePage(tabId: number): Promise<PageObservation> {
 }
 
 async function readPageDocument(tabId: number): Promise<FullPageDocument> {
+  const read = async () =>
+    addFrameDocuments(
+      tabId,
+      await sendTabMessage<FullPageDocument>(tabId, {
+        type: "CONTENT_READ_PAGE",
+      }),
+    );
   try {
-    return await sendTabMessage<FullPageDocument>(tabId, {
-      type: "CONTENT_READ_PAGE",
-    });
+    return await read();
   } catch (firstError) {
     try {
       await tryInjectContentScript(tabId);
       await sleep(250);
-      return await sendTabMessage<FullPageDocument>(tabId, {
-        type: "CONTENT_READ_PAGE",
-      });
+      return await read();
     } catch {
       throw new Error(
         `Could not read the full page document. ${getErrorMessage(firstError)}`,
@@ -2377,11 +2406,18 @@ async function settleAfterActions(
     return;
   }
 
+  // A frame from another site changes without any trace in the page around it.
+  const lastInteraction = actions
+    .slice()
+    .reverse()
+    .find((action) => needsAutomaticDomSettlement([action]));
+  const frameId = lastInteraction ? getActionFrameId(lastInteraction) : 0;
   const settlement = await waitForDomSettlement(
     () =>
       readSettlementSample(
         session.activeTabId,
         isInteraction ? "interaction" : "navigation",
+        frameId,
       ),
     sleep,
     () => isStopped(taskId),
@@ -2398,11 +2434,12 @@ async function settleAfterActions(
 async function readSettlementSample(
   tabId: number,
   settlingAfter: SettlingAfter,
+  frameId = 0,
 ): Promise<DomSettlementSample | undefined> {
   const check = await checkWaitConditionSafely(tabId, {
     condition: "dom_stable",
     settlingAfter,
-  });
+  }, frameId);
   if (!check) {
     return undefined;
   }
@@ -2423,27 +2460,53 @@ async function readSettlementSample(
 async function checkWaitConditionSafely(
   tabId: number,
   request: Parameters<typeof sendWaitCheck>[1],
+  frameId = 0,
 ): Promise<ContentWaitCheckResult | undefined> {
+  if (request.elementId) {
+    const target = parseElementId(request.elementId);
+    frameId = target.frameId;
+    request = { ...request, elementId: target.elementId };
+  }
+  let check: ContentWaitCheckResult | undefined;
   try {
-    return await sendWaitCheck(tabId, request);
+    check = await sendWaitCheck(tabId, request, frameId);
   } catch {
     try {
-      await tryInjectContentScript(tabId);
-      return await sendWaitCheck(tabId, request);
+      await tryInjectContentScript(tabId, frameId);
+      check = await sendWaitCheck(tabId, request, frameId);
     } catch {
-      return undefined;
+      // The action may have closed its frame.
+      return frameId === 0 || request.elementId
+        ? undefined
+        : checkWaitConditionSafely(tabId, request);
     }
   }
+
+  const { condition } = request;
+  const undecided =
+    (condition === "text_present" && !check.matched) ||
+    (condition === "text_absent" && check.matched);
+  if (!undecided) return check;
+  const frameChecks = await Promise.all(
+    (await listEmbeddedFrames(tabId)).map((frame) =>
+      sendWaitCheck(tabId, request, frame.frameId).catch(() => undefined),
+    ),
+  );
+  const found = frameChecks.some(
+    (entry) => entry && entry.matched === (condition === "text_present"),
+  );
+  return found ? { ...check, matched: condition === "text_present" } : check;
 }
 
 function sendWaitCheck(
   tabId: number,
   request: ContentWaitCheckRequest,
+  frameId = 0,
 ): Promise<ContentWaitCheckResult> {
   return sendTabMessage<ContentWaitCheckResult>(tabId, {
     type: "CONTENT_CHECK_WAIT",
     request,
-  });
+  }, frameId);
 }
 
 function createRunningSession(
@@ -3035,6 +3098,16 @@ async function executeAction(
 ): Promise<ContentActionResult> {
   const tabBeforeNavigation =
     action.type === "navigate" ? await getTabSafely(tabId) : undefined;
+  const frameId = action.type === "navigate" ? 0 : getActionFrameId(action);
+  if (frameId === undefined) {
+    return {
+      ok: false,
+      recoverable: true,
+      notExecuted: true,
+      message: "One action cannot combine elements from different embedded frames.",
+    };
+  }
+  const trusted = await prepareTrustedInput(tabId, action, frameId);
   try {
     const result = await sendTabMessage<ContentActionResult>(tabId, {
       type: "CONTENT_EXECUTE",
@@ -3042,15 +3115,48 @@ async function executeAction(
       askBeforeSending:
         !runningSession?.settings.autonomous &&
         runningSession?.settings.askBeforeSending !== false,
-      action,
+      action: frameId === 0 ? action : toFrameLocalAction(action),
       trackResponse,
-    });
+      trusted,
+    }, frameId);
+    if (result.trustedInput) {
+      try {
+        await sendTrustedInput(tabId, result.trustedInput);
+      } catch (error) {
+        return {
+          ok: false,
+          recoverable: true,
+          message: `Real input failed, and the action may be incomplete. Check the page before repeating it. ${getErrorMessage(error)}`,
+          observation: await observePageSafely(tabId),
+        };
+      }
+      await sleep(TRUSTED_INPUT_DELAY_MS);
+      return {
+        ...result,
+        trustedInput: undefined,
+        observation: await observePageSafely(tabId),
+      };
+    }
     if (result.ok && action.type === "navigate") {
       await waitForTabToSettle(tabId, tabBeforeNavigation?.url);
       return {
         ...result,
         observation: await observePageSafely(tabId),
       };
+    }
+    if (result.observation) {
+      // Each content script sees only its own part of the page.
+      result.observation =
+        frameId === 0
+          ? await addEmbeddedFrames(
+              tabId,
+              result.observation,
+              normalizePositiveInteger(
+                runningSession?.settings.observationTokenLimit,
+                DEFAULT_SETTINGS.observationTokenLimit!,
+              ),
+            )
+          : await observePageSafely(tabId);
     }
     return result;
   } catch (error) {
@@ -3068,6 +3174,36 @@ async function executeAction(
     throw new Error(
       `Could not execute ${action.type}: ${getErrorMessage(error)}`,
     );
+  }
+}
+
+// Real input needs the visible tab. Frames from other sites report positions the
+// browser cannot use, so they always get simulated input.
+async function prepareTrustedInput(
+  tabId: number,
+  action: AgentAction,
+  frameId: number,
+): Promise<boolean> {
+  const session = runningSession;
+  if (
+    !session?.settings.trustedInput ||
+    session.trustedInputUnavailable ||
+    frameId !== 0 ||
+    tabId !== session.activeTabId ||
+    !["click", "click_at", "hover", "fill", "type", "press_key"].includes(action.type)
+  ) {
+    return false;
+  }
+  try {
+    await attachTrustedInput(tabId);
+    return true;
+  } catch (error) {
+    session.trustedInputUnavailable = true;
+    appendLog(
+      "warning",
+      `Real mouse and keyboard input is unavailable, so this task continues with simulated input. ${getErrorMessage(error)}`,
+    );
+    return false;
   }
 }
 
@@ -3737,6 +3873,8 @@ function canActionUnloadContentScript(action: AgentAction): boolean {
   return (
     action.type === "click" ||
     action.type === "multi_click" ||
+    action.type === "click_at" ||
+    action.type === "press_key" ||
     action.type === "navigate" ||
     action.type === "go_back"
   );
@@ -4897,6 +5035,12 @@ function formatAction(action: AgentAction): string {
   if (action.type === "select") {
     return `select on ${action.elementId || "element"}`;
   }
+  if (action.type === "hover") {
+    return `point at ${action.elementId || "element"}`;
+  }
+  if (action.type === "click_at") {
+    return `click at position ${action.x}, ${action.y}`;
+  }
   if (action.type === "press_key") {
     return `press ${action.key || action.text || "key"}`;
   }
@@ -5070,6 +5214,9 @@ function shouldHaltBatchAfterAction(action: AgentAction): boolean {
   return (
     isNavigationLikeAction(action) ||
     action.type === "run_parallel" ||
+    action.type === "hover" ||
+    action.type === "click_at" ||
+    (action.type === "press_key" && action.key === "Enter") ||
     action.type === "wait_for" ||
     action.type === "read_page" ||
     action.type === "inspect_screenshot"
@@ -5146,6 +5293,11 @@ function getInputActionKey(
   action: AgentAction,
   tabAlias: string,
 ): string | undefined {
+  // These say what the result must be, so repeating them later can be right.
+  if (action.replace || action.checked !== undefined) {
+    return undefined;
+  }
+
   const prefix = `${tabAlias}:${action.guard?.documentId || "unguarded"}:`;
   if (action.type === "multi_click") {
     return action.elementIds?.length

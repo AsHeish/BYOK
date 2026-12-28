@@ -1,4 +1,4 @@
-import { executeAction } from "./actions";
+import { executeAction, getDeepActiveElement, getPointTarget } from "./actions";
 import { getMappedElement, getFormStateFingerprint, getElementFingerprint, checkWaitCondition, observePage } from "./domMap";
 import { readFullPageDocument } from "./pageReader";
 import { readSettlementSignals } from "./settlement";
@@ -41,6 +41,17 @@ function isFormField(element: Element): element is HTMLInputElement | HTMLTextAr
   return element.matches("input,textarea,select");
 }
 
+function getWrittenText(element: Element | null | undefined): string | undefined {
+  if (!element) return undefined;
+  const field = isFormField(element) && !element.matches("select,[type=checkbox],[type=radio],[type=button],[type=submit]")
+    ? element : undefined;
+  const editor = field ? undefined : element.closest("[contenteditable]:not([contenteditable=false])");
+  const text = (field ? field.value : editor?.textContent || "").trim();
+  if (!text) return undefined;
+  const name = (field || editor)?.getAttribute("aria-label") || field?.name || "Text";
+  return `${name}: ${field?.type === "password" ? "[hidden]" : text.slice(0, 500)}`;
+}
+
 function highlightElement(element: HTMLElement) {
   element.animate?.([
     { outline: "3px solid #ffcf27", outlineOffset: "3px", backgroundColor: "#ffe16e66" },
@@ -72,8 +83,9 @@ async function handleMessage(message: BackgroundToContentMessage) {
       }
     }
     if (message.askBeforeSending) {
-      const enter = action.type === "press_key" && (action.key || action.text)?.toLowerCase() === "enter";
-      const controls = enter ? [targets[0] || document.activeElement] :
+      const enter = action.type === "press_key" && action.key === "Enter";
+      const controls = enter ? [targets[0] || getDeepActiveElement()] :
+        action.type === "click_at" ? [getPointTarget(action)?.element] :
         action.type === "click" || action.type === "multi_click" ? targets : [];
       for (const element of controls) {
         const control = element?.closest("button,input,[role=button]") || element;
@@ -81,7 +93,9 @@ async function handleMessage(message: BackgroundToContentMessage) {
           (isFormControl(control) ? control.value : "");
         const submit = isFormControl(control) && ["submit", "image"].includes(control.type);
         const form = element?.closest("form") || (isFormControl(control) ? control.form : null);
-        if (!(form && (enter || submit)) && !/^(send|submit|publish|post|place order|pay|confirm purchase)\b/i.test(label)) continue;
+        // Enter also sends messages in chat boxes, which often have no form.
+        const written = enter && !form ? getWrittenText(element) : undefined;
+        if (!(form && (enter || submit)) && !written && !/^(send|submit|publish|post|place order|pay|confirm purchase)\b/i.test(label)) continue;
         const fingerprint = getFormStateFingerprint();
         const identity = element && getElementFingerprint(element as HTMLElement);
         const fields = Array.from(form?.elements || []).flatMap(field => {
@@ -91,6 +105,7 @@ async function handleMessage(message: BackgroundToContentMessage) {
           const value = field.type === "password" ? "[hidden]" : field.value;
           return [`${field.labels?.[0]?.textContent?.trim() || field.name || field.type}: ${value.slice(0, 500)}`];
         });
+        if (written) fields.push(written);
         const allowed = await chrome.runtime.sendMessage({
           type: "FORM_REVIEW", origin: location.origin, label: enter ? "Press Enter" : label || "Submit", fields
         }).catch(() => false);
@@ -102,7 +117,7 @@ async function handleMessage(message: BackgroundToContentMessage) {
         }
       }
     }
-    return executeAction(message.action, message.trackResponse);
+    return executeAction(message.action, message.trackResponse, message.trusted);
   }
 
   if (message.type === "CONTENT_READ_PAGE") {

@@ -88,6 +88,7 @@ The side-panel settings support:
 - `autonomous`: **Work autonomously** runs tasks without waiting for you, with the LLM planner, Jev Fast, and parallel tabs. Off by default. See [Autonomous Mode](#autonomous-mode).
 - `askBeforeSending`: **Ask me before sending forms** pauses the agent before it submits a form and shows the values it is about to send. On by default. See [Form Approval](#form-approval).
 - `highlightActions`: **Highlight what the agent touches** briefly outlines each control on the page as the agent uses it. On by default.
+- `trustedInput`: **Use real mouse and keyboard input** sends clicks, typing, and keys through the browser's debugger connection, for sites that ignore simulated input. Off by default. The browser shows a debugging bar while it is in use; cancelling that bar continues the task with simulated input. Dragging, embedded frames from other sites, and parallel tabs always use simulated input.
 - `saveRunHistory`: stores sanitized run reports locally; screenshots, uploaded files, form values, and API keys are never included in reports.
 - Named AI profiles: test the current connection, save new profiles, apply or update a selected profile, and delete profiles from Settings. Profiles can be exported and imported as versioned JSON. Exports include API keys in plaintext; imported name conflicts are retained as renamed copies such as `Work (imported)`. Profiles do not store Jev settings.
 
@@ -211,7 +212,7 @@ Every run has a requirement ledger. The model proposes requirements, but the ext
 
 `wait_for` polls a condition without blocking the Stop button. Supported conditions are `document_ready`, `dom_stable`, `url_changed`, `text_present`, `text_absent`, `element_hidden`, and `element_enabled`. Waits are capped at 15 seconds and return a fresh observation.
 
-`press_key` supports `Tab`, `Shift+Tab`, `PageUp`, and `PageDown`. PageUp/PageDown scroll the selected page or nested scroll container without advancing input focus. Unknown or missing keys are rejected rather than silently becoming Tab. Skipped/repeated fills no longer automatically press Tab. Existing nonempty field values remain preserved. `read_page` reads content but does not move the viewport or create new actionable element IDs; the planner must scroll and use the current observation rather than guess IDs from earlier steps.
+`press_key` supports `Tab`, `Shift+Tab`, `PageUp`, `PageDown`, `Enter`, `Escape`, and the arrow keys. Enter submits forms and is covered by form approval, also in chat boxes without a form. `hover` opens menus that react to pointing. `click_at` clicks a position in the latest screenshot, for canvases and maps. PageUp/PageDown scroll the selected page or nested scroll container without advancing input focus. Unknown or missing keys are rejected rather than silently becoming Tab. Skipped/repeated fills no longer automatically press Tab. Existing nonempty field values remain preserved unless the action sets `replace`, and a checkbox is unticked only by a click with `checked=false`. `read_page` reads content but does not move the viewport or create new actionable element IDs; the planner must scroll and use the current observation rather than guess IDs from earlier steps.
 
 Before another LLM step, ordinary browser interactions automatically wait for a complete, unchanged DOM across consecutive samples (at least 1 second, capped at 3 seconds), then the loop takes a fresh observation. The stability signature includes visible text, interactive control values/states, open shadow roots, and accessible same-origin frames. Navigation actions separately wait for Chrome tab completion and then up to 1.5 seconds more.
 
@@ -257,7 +258,7 @@ CAUTION: Nothing asks before a form, message, post, or purchase is sent. Use it 
 
 Page observation walks the top document, accessible same-origin iframe documents, and open shadow DOM roots. Mapped elements include optional `frame` and `root` context in the model prompt so repeated controls in embedded widgets can be distinguished.
 
-Cross-origin iframes and closed shadow roots are detected as inaccessible where possible. The agent will report them in the prompt context, but it cannot inspect or control their private DOM from the top-page content script.
+Iframes from other sites are read and controlled through the content script inside them. The five largest visible ones are included, their element IDs start with the frame number, such as `f12-el-3`, and one action cannot combine elements from different frames. Frames that refuse scripts and closed shadow roots are reported as inaccessible.
 
 ## Token Dashboard
 
@@ -318,7 +319,7 @@ Page observations are trimmed to roughly 4,000 input tokens. Only as many elemen
 
 - Only `http` and `https` pages are supported.
 - Browser internal pages, extension store pages, some PDFs, and restricted pages cannot be controlled.
-- The DOM mapper is intentionally small and visible-element focused. Same-origin iframes and open shadow roots are supported; cross-origin iframes and closed shadow roots remain browser-restricted.
+- The DOM mapper is intentionally small and visible-element focused. Iframes and open shadow roots are supported; closed shadow roots remain browser-restricted.
 - Drag-and-drop support uses synthetic pointer, mouse, and HTML5 drag events. Some sites only accept browser-trusted physical drag gestures, so specific quiz widgets may need targeted handling.
 - Downloaded files are detected through Chrome's downloads metadata. PDF summarization can fetch the original URL or use a staged PDF, but it cannot read arbitrary downloaded file paths directly from disk.
 - Screenshot fallback requires an OpenAI-compatible provider/model that accepts `image_url` message parts.

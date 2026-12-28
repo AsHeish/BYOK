@@ -51,7 +51,7 @@ describe("agent response mode prompt", () => {
       maxSteps: 10,
     });
     const system = getTextContent(messages[0].content);
-    expect(system).toContain("Tab, Shift+Tab, PageUp, or PageDown");
+    expect(system).toContain("Tab, Shift+Tab, PageUp, PageDown, Enter, Escape");
     expect(system).toContain("Never guess a field ID");
     expect(system).toContain("read_page does not scroll");
     expect(system).toContain("does not press Tab or advance focus");

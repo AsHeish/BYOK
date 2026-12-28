@@ -9,7 +9,11 @@ const mocks = vi.hoisted(() => ({
   state: vi.fn(),
 }));
 
-vi.mock("./actions", () => ({ executeAction: mocks.execute }));
+vi.mock("./actions", () => ({
+  executeAction: mocks.execute,
+  getDeepActiveElement: () => document.activeElement,
+  getPointTarget: () => ({ element: document.querySelector("button") }),
+}));
 vi.mock("./domMap", () => ({
   getMappedElement: mocks.getTarget,
   getElementFingerprint: () => "button",
@@ -77,6 +81,21 @@ describe("agent form review", () => {
     expect((await click()).ok).toBe(false);
     expect(mocks.send.mock.calls[0][0].fields).toEqual(["city: Paris", "password: [hidden]"]);
     expect(mocks.execute).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["Enter in a form", { type: "press_key", key: "Enter", elementId: "field" }, "input"],
+    ["Enter in a chat box without a form", { type: "press_key", key: "Enter", elementId: "field" }, "textarea"],
+    ["a click by position", { type: "click_at", x: 1, y: 1 }, "button"],
+  ] as const)("reviews %s", async (_name, action, selector) => {
+    document.body.insertAdjacentHTML("beforeend", '<textarea aria-label="Message">Hello team</textarea>');
+    mocks.getTarget.mockReturnValue(document.querySelector(selector));
+    mocks.send.mockResolvedValueOnce(false);
+    const result = await new Promise<ContentActionResult>(resolve =>
+      receive({ type: "CONTENT_EXECUTE", askBeforeSending: true, action }, {}, resolve));
+    expect(result.ok).toBe(false);
+    expect(mocks.execute).not.toHaveBeenCalled();
+    if (selector === "textarea") expect(mocks.send.mock.calls[0][0].fields).toEqual(["Message: Hello team"]);
   });
 
   it("respects the setting when review is turned off", async () => {

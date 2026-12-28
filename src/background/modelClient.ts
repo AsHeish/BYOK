@@ -26,6 +26,7 @@ import {
   isNetworkError,
   MAX_TRANSIENT_RETRIES,
 } from "./modelRetry";
+import { AGENT_KEY_LIST, normalizeAgentKey } from "../shared/keys";
 import { readRetryHeaders } from "../shared/modelTransport";
 
 const MAX_TIMEOUT_ATTEMPTS = 4;
@@ -1999,7 +2000,7 @@ function normalizeAgentAction(value: unknown): AgentAction[] {
       getString(value.text) ||
       getString(value.value) ||
       getString(value.answer),
-    key: normalizeKey(value.key) || normalizeKey(value.text),
+    key: normalizeAgentKey(value.key) || normalizeAgentKey(value.text),
     url: getString(value.url),
     tabAlias:
       getString(value.tabAlias) ||
@@ -2018,11 +2019,15 @@ function normalizeAgentAction(value: unknown): AgentAction[] {
       value.waitCondition || value.wait_condition || value.condition,
     ),
     timeoutMs: getNumber(value.timeoutMs) || getNumber(value.timeout_ms),
+    replace: value.replace === true || undefined,
+    checked: typeof value.checked === "boolean" ? value.checked : undefined,
+    x: getNumber(value.x),
+    y: getNumber(value.y),
   };
 
   if (action.type === "press_key" && !action.key) {
     throw new ModelClientError(
-      "The model JSON contains an unsupported or missing key. Use Tab, Shift+Tab, PageUp, or PageDown; never substitute another key.",
+      `The model JSON contains an unsupported or missing key. Use one of: ${AGENT_KEY_LIST}. Never substitute another key.`,
     );
   }
 
@@ -2130,6 +2135,10 @@ function normalizeActionType(type: string): AgentAction["type"] | undefined {
     select: "select",
     press_key: "press_key",
     key: "press_key",
+    hover: "hover",
+    mouse_over: "hover",
+    click_at: "click_at",
+    click_position: "click_at",
     summarize_page: "summarize_page",
     page_summary: "summarize_page",
     summarize_webpage: "summarize_page",
@@ -2343,22 +2352,6 @@ function normalizeWaitCondition(value: unknown): WaitCondition | undefined {
     .toLowerCase()
     .replace(/[\s-]+/g, "_") as WaitCondition;
   return allowed.includes(normalized) ? normalized : undefined;
-}
-
-function normalizeKey(value: unknown): AgentAction["key"] | undefined {
-  const normalized = String(value || "")
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, "");
-  if (normalized === "tab") {
-    return "Tab";
-  }
-  if (normalized === "shift+tab" || normalized === "shifttab") {
-    return "Shift+Tab";
-  }
-  if (normalized === "pageup" || normalized === "pgup") return "PageUp";
-  if (normalized === "pagedown" || normalized === "pgdn") return "PageDown";
-  return undefined;
 }
 
 function normalizeDirection(

@@ -16,6 +16,10 @@ export function describeStep(action: AgentAction, target?: StepTarget): string |
   switch (action.type) {
     case "click":
       return named("Click", "Click on the page");
+    case "click_at":
+      return "Click on the page";
+    case "hover":
+      return named("Point at", "Point at the page");
     case "multi_click":
       return `Click ${countOf(action.elementIds?.length, "item")}`;
     case "fill":

@@ -1265,7 +1265,7 @@ describe("Jev background loop integration", () => {
     for (const { content } of withImage) {
       expect(content).toContainEqual({
         type: "image_url",
-        image_url: { url: "data:image/jpeg;base64,stuck", detail: "low" },
+        image_url: { url: "data:image/jpeg;base64,stuck", detail: "auto" },
       });
       expect(content[0].text).toContain(
         "The last 2 steps failed, so a screenshot of what is on screen is attached.",

@@ -515,6 +515,14 @@ export function SettingsPanel({
         <label><input type="checkbox" checked={settings.highlightActions !== false}
           onChange={event => onChange({ ...settings, highlightActions: event.target.checked })} />
           Highlight what the agent touches</label>
+        <label><input type="checkbox" checked={settings.trustedInput === true}
+          onChange={event => onChange({ ...settings, trustedInput: event.target.checked })} />
+          Use real mouse and keyboard input</label>
+        {settings.trustedInput ? (
+          <p className="storage-note">
+            For sites that ignore simulated clicks and typing. The browser shows a debugging bar while the agent works.
+          </p>
+        ) : null}
         <label><input type="checkbox" checked={settings.saveRunHistory}
           onChange={event => onChange({ ...settings, saveRunHistory: event.target.checked })} />
           Save run reports on this computer</label>

@@ -57,6 +57,8 @@ const AUTO_SETTLE_ACTION_TYPES = new Set<AgentAction["type"]>([
   "type",
   "select",
   "press_key",
+  "hover",
+  "click_at",
   "scroll",
 ]);
 

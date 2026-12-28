@@ -15,10 +15,11 @@ export function getActiveTab(): Promise<chrome.tabs.Tab | undefined> {
 
 export function sendTabMessage<T>(
   tabId: number,
-  message: BackgroundToContentMessage
+  message: BackgroundToContentMessage,
+  frameId = 0
 ): Promise<T> {
   return new Promise((resolve, reject) => {
-    chrome.tabs.sendMessage(tabId, message, { frameId: 0 }, (response: T | undefined) => {
+    chrome.tabs.sendMessage(tabId, message, { frameId }, (response: T | undefined) => {
       const error = chrome.runtime.lastError;
       if (error) {
         reject(new Error(error.message));
@@ -33,9 +34,9 @@ export function sendTabMessage<T>(
   });
 }
 
-export async function tryInjectContentScript(tabId: number): Promise<void> {
+export async function tryInjectContentScript(tabId: number, frameId = 0): Promise<void> {
   await chrome.scripting.executeScript({
-    target: { tabId, frameIds: [0] },
+    target: { tabId, frameIds: [frameId] },
     files: ["content.js"]
   });
 }

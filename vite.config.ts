@@ -11,16 +11,12 @@ export default defineConfig({
     rollupOptions: {
       input: {
         sidepanel: resolve(__dirname, "sidepanel.html"),
-        background: resolve(__dirname, "src/background/index.ts"),
-        content: resolve(__dirname, "src/content/index.ts")
+        background: resolve(__dirname, "src/background/index.ts")
       },
       output: {
         entryFileNames: (chunk) => {
           if (chunk.name === "background") {
             return "background.js";
-          }
-          if (chunk.name === "content") {
-            return "content.js";
           }
           return "assets/[name]-[hash].js";
         },

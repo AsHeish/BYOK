@@ -1,5 +1,6 @@
 import { extractPageData, getDocumentId, getElementFingerprint, getFormStateFingerprint, getHitElement, getMappedElement, getScrollContainer, observePage } from "./domMap";
 import { trackPageResponse } from "./settlement";
+import { AGENT_KEY_LIST, KEY_CODES, normalizeAgentKey, type AgentKey } from "../shared/keys";
 import type { AgentAction, ContentActionResult } from "../shared/types";
 
 type ElementLookup = { ok: true; value: HTMLElement } | { ok: false; message: string; recoverable?: boolean };
@@ -71,7 +72,7 @@ const editableContextSelector = [
   ".MuiAutocomplete-root"
 ].join(",");
 
-export async function executeAction(action: AgentAction, trackResponse = false): Promise<ContentActionResult> {
+export async function executeAction(action: AgentAction, trackResponse = false, trusted = false): Promise<ContentActionResult> {
   if (action.guard) {
     const refusal = validateActionGuard(action);
     if (refusal) return { ok: false, recoverable: true, notExecuted: true, message: refusal };
@@ -82,10 +83,10 @@ export async function executeAction(action: AgentAction, trackResponse = false):
   }
   switch (action.type) {
     case "click":
-      return withFreshObservation(clickElement(action.elementId), action);
+      return withFreshObservation(clickElement(action.elementId, action.checked, trusted), action);
 
     case "multi_click":
-      return withFreshObservation(clickMultipleElements(action.elementIds), action);
+      return withFreshObservation(clickMultipleElements(action.elementIds, action.checked), action);
 
     case "drag":
       return withFreshObservation(dragElementToTarget(action.elementId, action.targetElementId), action);
@@ -98,13 +99,19 @@ export async function executeAction(action: AgentAction, trackResponse = false):
 
     case "fill":
     case "type":
-      return withFreshObservation(typeIntoElement(action.elementId, action.text || "", action), action);
+      return withFreshObservation(typeIntoElement(action.elementId, action.text || "", action, trusted), action);
 
     case "select":
       return withFreshObservation(selectOption(action.elementId, action.text || ""), action);
 
     case "press_key":
-      return withFreshObservation(pressKey(action.key || action.text || "", action.elementId), action);
+      return withFreshObservation(pressKey(action.key || action.text || "", action.elementId, trusted), action);
+
+    case "hover":
+      return withFreshObservation(hoverElement(action.elementId, trusted), action);
+
+    case "click_at":
+      return withFreshObservation(clickAtPoint(action, trusted), action);
 
     case "scroll":
       return withFreshObservation(scrollPage(action.direction || "down"), action);
@@ -234,6 +241,9 @@ async function withFreshObservation(
     return result;
   }
 
+  // The background sends the real input and then observes the page itself.
+  if (result.trustedInput) return result;
+
   if (action?.guard) await waitForInteraction(action);
   else await sleep(120);
   return {
@@ -271,22 +281,137 @@ async function waitForInteraction(action: AgentAction): Promise<void> {
   });
 }
 
-function clickElement(elementId?: string): ContentActionResult {
+function clickElement(elementId?: string, checked?: boolean, trusted = false): ContentActionResult {
   const lookup = requireElement(elementId);
   if (!lookup.ok) {
     return lookup;
   }
 
   const element = lookup.value;
-  activateElement(element);
+  const target = getBestActivationTarget(element);
+  const current = getChoiceState(target);
+  const nativeChoice = isInputElement(target) && (target.type === "checkbox" || target.type === "radio");
+  // A repeated click must not undo an answer, so unticking has to be asked for.
+  const wanted = checked ?? (nativeChoice ? true : undefined);
+  if (checked !== undefined && current === checked) {
+    return {
+      ok: true,
+      message: `${describeElement(target)} is already ${current ? "selected" : "not selected"}, so it was not clicked.`
+    };
+  }
+  if (nativeChoice && current && wanted) {
+    return {
+      ok: true,
+      message: `${describeElement(target)} is already selected, so it was not clicked.${
+        target.type === "checkbox" ? " To untick it, use click with checked=false." : ""
+      }`
+    };
+  }
+  if (checked === false && isInputElement(target) && target.type === "radio") {
+    return { ok: false, recoverable: true, notExecuted: true, message: "A radio option cannot be unticked. Select another option instead." };
+  }
 
-  return {
-    ok: true,
-    message: `Clicked ${describeElement(element)}.`
-  };
+  const message = `${checked === false ? "Unticked" : "Clicked"} ${describeElement(element)}.`;
+  // A real click would open a native list or file dialog, which the agent cannot use.
+  const opensNativeUi = isSelectElement(target) || (isInputElement(target) && target.type === "file");
+  if (trusted && !opensNativeUi) {
+    const surface = getChoiceClickSurface(target);
+    prepareElement(surface);
+    return { ok: true, message, trustedInput: { kind: "click", ...getWindowPoint(surface) } };
+  }
+  activateElement(element, wanted);
+  return { ok: true, message };
 }
 
-async function clickMultipleElements(elementIds?: string[]): Promise<ContentActionResult> {
+function hoverElement(elementId: string | undefined, trusted: boolean): ContentActionResult {
+  const lookup = requireElement(elementId);
+  if (!lookup.ok) return lookup;
+  const element = lookup.value;
+  element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  const message = `Pointed at ${describeElement(element)}. Anything it opened is in the new observation.`;
+  if (trusted) return { ok: true, message, trustedInput: { kind: "hover", ...getWindowPoint(element) } };
+
+  const { clientX, clientY } = getElementCenter(element);
+  const init: PointerEventInit = { bubbles: true, cancelable: true, composed: true, clientX, clientY, pointerType: "mouse", view: element.ownerDocument.defaultView };
+  element.dispatchEvent(new PointerEvent("pointerover", init));
+  element.dispatchEvent(new MouseEvent("mouseover", init));
+  // Enter events do not bubble, so every ancestor gets its own, from the outside in.
+  const ancestors: Element[] = [];
+  for (let node: Element | null = element; node; node = node.parentElement) ancestors.unshift(node);
+  for (const node of ancestors) {
+    node.dispatchEvent(new PointerEvent("pointerenter", { ...init, bubbles: false }));
+    node.dispatchEvent(new MouseEvent("mouseenter", { ...init, bubbles: false }));
+  }
+  element.dispatchEvent(new PointerEvent("pointermove", init));
+  element.dispatchEvent(new MouseEvent("mousemove", init));
+  return { ok: true, message };
+}
+
+export interface PointTarget {
+  element: HTMLElement;
+  clientX: number;
+  clientY: number;
+}
+
+// Finds what a click_at position hits, looking inside same-origin frames.
+export function getPointTarget(action: AgentAction): PointTarget | undefined {
+  let clientX = Math.min(((action.x ?? 0) / 1000) * window.innerWidth, window.innerWidth - 1);
+  let clientY = Math.min(((action.y ?? 0) / 1000) * window.innerHeight, window.innerHeight - 1);
+  let element = getHitElement(document, clientX, clientY);
+  while (isHtmlElement(element) && isIframeElement(element) && element.contentDocument) {
+    const rect = element.getBoundingClientRect();
+    clientX -= rect.left + element.clientLeft;
+    clientY -= rect.top + element.clientTop;
+    element = getHitElement(element.contentDocument, clientX, clientY);
+  }
+  // Icons are often SVG shapes inside the control.
+  if (element && !isHtmlElement(element)) element = element.closest("svg")?.parentElement || null;
+  return isHtmlElement(element) ? { element, clientX, clientY } : undefined;
+}
+
+function clickAtPoint(action: AgentAction, trusted: boolean): ContentActionResult {
+  const target = getPointTarget(action);
+  if (!target) {
+    return { ok: false, recoverable: true, notExecuted: true, message: "Nothing on the page can be clicked at that position." };
+  }
+  const { element, clientX, clientY } = target;
+  if (isIframeElement(element)) {
+    return { ok: false, recoverable: true, notExecuted: true, message: "That position is inside an embedded frame from another site. Use the frame's element IDs instead." };
+  }
+  const message = `Clicked ${describeElement(element)} at the given position.`;
+  if (trusted) {
+    return { ok: true, message, trustedInput: {
+      kind: "click",
+      x: ((action.x ?? 0) / 1000) * window.innerWidth,
+      y: ((action.y ?? 0) / 1000) * window.innerHeight,
+    } };
+  }
+  element.closest<HTMLElement>("a[href],button,input,select,textarea,[tabindex],[contenteditable='true']")?.focus({ preventScroll: true });
+  dispatchPointerSequence(element, { clientX, clientY });
+  element.dispatchEvent(new MouseEvent("click", {
+    bubbles: true, cancelable: true, composed: true, clientX, clientY, detail: 1, view: element.ownerDocument.defaultView
+  }));
+  return { ok: true, message };
+}
+
+// The element's center in the coordinates of this script's window.
+function getWindowPoint(element: HTMLElement): { x: number; y: number } {
+  const { clientX, clientY } = getElementCenter(element);
+  let x = clientX;
+  let y = clientY;
+  let view = element.ownerDocument.defaultView;
+  while (view && view !== window) {
+    const frame: Element | null = view.frameElement;
+    if (!frame) break;
+    const rect = frame.getBoundingClientRect();
+    x += rect.left + frame.clientLeft;
+    y += rect.top + frame.clientTop;
+    view = frame.ownerDocument.defaultView;
+  }
+  return { x, y };
+}
+
+async function clickMultipleElements(elementIds?: string[], checked = true): Promise<ContentActionResult> {
   const uniqueElementIds = Array.from(new Set(elementIds || [])).filter(Boolean);
   if (uniqueElementIds.length === 0) {
     return {
@@ -312,20 +437,20 @@ async function clickMultipleElements(elementIds?: string[]): Promise<ContentActi
   const skipped: string[] = [];
   for (const element of elements) {
     const target = getBestActivationTarget(element);
-    if (isAlreadySelectedChoice(target)) {
+    if (getChoiceState(target) === checked) {
       skipped.push(describeElement(target));
       continue;
     }
 
-    activateElement(element);
+    activateElement(element, checked);
     clicked.push(describeElement(target));
     await sleep(80);
   }
 
-  const skippedMessage = skipped.length ? ` Skipped already selected: ${skipped.join(", ")}.` : "";
+  const skippedMessage = skipped.length ? ` Skipped already ${checked ? "selected" : "unselected"}: ${skipped.join(", ")}.` : "";
   return {
     ok: true,
-    message: `Selected ${clicked.length} option${clicked.length === 1 ? "" : "s"}: ${clicked.join(", ") || "none"}.${skippedMessage}`
+    message: `${checked ? "Selected" : "Unselected"} ${clicked.length} option${clicked.length === 1 ? "" : "s"}: ${clicked.join(", ") || "none"}.${skippedMessage}`
   };
 }
 
@@ -469,7 +594,7 @@ async function uploadStagedFile(elementId: string | undefined, fileId: string | 
   };
 }
 
-async function typeIntoElement(elementId: string | undefined, text: string, action?: AgentAction): Promise<ContentActionResult> {
+async function typeIntoElement(elementId: string | undefined, text: string, action?: AgentAction, trusted = false): Promise<ContentActionResult> {
   const lookup = requireElement(elementId);
   if (!lookup.ok) {
     return lookup;
@@ -501,39 +626,46 @@ async function typeIntoElement(elementId: string | undefined, text: string, acti
 
   prepareElement(editable);
 
+  const replace = action?.replace === true;
+  if (hasExistingEditableValue(editable) && !replace) {
+    return skipAlreadyFilledField(editable);
+  }
+  const message = `${replace ? "Replaced the value of" : "Typed into"} ${describeElement(editable)}.`;
+  // Date, number and similar fields do not accept inserted text.
+  const acceptsText = !isInputElement(editable) || ["text", "search", "email", "url", "tel", "password"].includes(editable.type);
+  if (trusted && text && acceptsText) {
+    selectEditableContent(editable);
+    return { ok: true, message, trustedInput: { kind: "text", text } };
+  }
+
   if (isInputElement(editable)) {
-    if (hasExistingEditableValue(editable)) {
-      return skipAlreadyFilledField(editable);
-    }
     setNativeValue(editable, text);
     dispatchFormEvents(editable);
     return {
       ok: true,
-      message: `Typed into ${describeElement(editable)}.`
+      message
     };
   }
 
   if (isTextAreaElement(editable)) {
-    if (hasExistingEditableValue(editable)) {
-      return skipAlreadyFilledField(editable);
-    }
     setNativeValue(editable, text);
     dispatchFormEvents(editable);
     return {
       ok: true,
-      message: `Typed into ${describeElement(editable)}.`
+      message
     };
   }
 
   if (editable.isContentEditable) {
-    if (hasExistingEditableValue(editable)) {
-      return skipAlreadyFilledField(editable);
+    // Rich text editors follow editing commands, not direct changes to their content.
+    selectEditableContent(editable);
+    if (!editable.ownerDocument.execCommand?.(text ? "insertText" : "delete", false, text)) {
+      editable.textContent = text;
+      dispatchInputEvent(editable);
     }
-    editable.textContent = text;
-    dispatchInputEvent(editable);
     return {
       ok: true,
-      message: `Typed into ${describeElement(editable)}.`
+      message
     };
   }
 
@@ -619,8 +751,16 @@ function normalizeTypedValue(value: string): string {
 function skipAlreadyFilledField(editable: TextEditableElement): ContentActionResult {
   return {
     ok: true,
-    message: `Skipped typing because ${describeElement(editable)} already has a value. No automatic Tab or focus advance was performed.`
+    message: `Skipped typing because ${describeElement(editable)} already has a value. No automatic Tab or focus advance was performed. To change it, use fill with replace=true.`
   };
+}
+
+function selectEditableContent(editable: TextEditableElement): void {
+  if (isInputElement(editable) || isTextAreaElement(editable)) {
+    editable.select();
+    return;
+  }
+  editable.ownerDocument.getSelection()?.selectAllChildren(editable);
 }
 
 function findNestedTextEditable(element: HTMLElement): TextEditableElement | undefined {
@@ -956,14 +1096,14 @@ function isTextEntryInput(element: HTMLInputElement): boolean {
   return !element.readOnly && !["button", "submit", "reset", "checkbox", "radio", "file", "hidden"].includes(element.type);
 }
 
-async function pressKey(key: string, startingElementId?: string): Promise<ContentActionResult> {
-  const normalizedKey = normalizeSupportedKey(key);
+async function pressKey(key: string, startingElementId?: string, trusted = false): Promise<ContentActionResult> {
+  const normalizedKey = normalizeAgentKey(key);
   if (!normalizedKey) {
     return {
       ok: false,
       recoverable: true,
       notExecuted: true,
-      message: "Unsupported or missing key. Use Tab, Shift+Tab, PageUp, or PageDown. No other key was substituted."
+      message: `Unsupported or missing key. Use one of: ${AGENT_KEY_LIST}. No other key was substituted.`
     };
   }
 
@@ -977,13 +1117,26 @@ async function pressKey(key: string, startingElementId?: string): Promise<Conten
   }
 
   const activeElement = getDeepActiveElement() || document.body;
-  dispatchKeyboardEvent(activeElement, "keydown", normalizedKey);
+  if (isIframeElement(activeElement)) {
+    return { ok: false, recoverable: true, notExecuted: true, message: "The focus is inside an embedded frame. Set elementId to the frame's element that should receive the key." };
+  }
+  const pressed = `Pressed ${normalizedKey} in ${describeElement(activeElement)}.`;
+  if (trusted) {
+    return { ok: true, message: pressed, trustedInput: { kind: "key", key: normalizedKey } };
+  }
+  const proceed = dispatchKeyboardEvent(activeElement, "keydown", normalizedKey);
+  if (normalizedKey !== "Tab" && normalizedKey !== "Shift+Tab") {
+    if (proceed) performKeyDefault(activeElement, normalizedKey);
+    if (activeElement.isConnected) dispatchKeyboardEvent(activeElement, "keyup", normalizedKey);
+    return { ok: true, message: pressed };
+  }
 
   const target = focusAdjacentElement(normalizedKey === "Shift+Tab", activeElement.ownerDocument);
   if (!target) {
     dispatchKeyboardEvent(activeElement, "keyup", normalizedKey);
     return {
       ok: false,
+      recoverable: true,
       message: "No next focusable element was found."
     };
   }
@@ -1016,17 +1169,62 @@ function focusStartingElement(elementId?: string): ContentActionResult {
   };
 }
 
-function normalizeSupportedKey(key: string): AgentAction["key"] | undefined {
-  const normalized = key.trim().toLowerCase().replace(/\s+/g, "");
-  if (normalized === "tab") {
-    return "Tab";
+// Synthetic key events do not trigger the browser's own reaction, so it is repeated here.
+function performKeyDefault(element: HTMLElement, key: AgentKey): void {
+  if (key === "Enter") {
+    performEnter(element);
+    return;
   }
-  if (normalized === "shift+tab" || normalized === "shifttab") {
-    return "Shift+Tab";
+  if (key === "Escape") {
+    const dialog = element.closest<HTMLDialogElement>("dialog[open]") || element.ownerDocument.querySelector<HTMLDialogElement>("dialog[open]");
+    if (dialog?.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();
+    return;
   }
-  if (normalized === "pageup" || normalized === "pgup") return "PageUp";
-  if (normalized === "pagedown" || normalized === "pgdn") return "PageDown";
-  return undefined;
+  if (isSelectElement(element)) {
+    const options = Array.from(element.options);
+    const candidates = key === "ArrowUp" || key === "ArrowLeft"
+      ? options.slice(0, element.selectedIndex).reverse()
+      : options.slice(element.selectedIndex + 1);
+    const next = candidates.find((option) => !option.disabled);
+    if (!next) return;
+    element.selectedIndex = options.indexOf(next);
+    dispatchFormEvents(element);
+  } else if (isInputElement(element) && !element.readOnly
+    && (element.type === "range" || (element.type === "number" && (key === "ArrowUp" || key === "ArrowDown")))) {
+    if (key === "ArrowDown" || key === "ArrowLeft") element.stepDown();
+    else element.stepUp();
+    dispatchFormEvents(element);
+  }
+}
+
+function performEnter(element: HTMLElement): void {
+  if (isTextAreaElement(element)) {
+    if (element.readOnly) return;
+    if (!element.ownerDocument.execCommand?.("insertText", false, "\n")) {
+      setNativeValue(element, `${element.value}\n`);
+      dispatchInputEvent(element);
+    }
+    return;
+  }
+  if (element.isContentEditable) {
+    element.ownerDocument.execCommand?.("insertParagraph");
+    return;
+  }
+  if (isButtonElement(element) || isAnchorElement(element) || element.localName === "summary"
+    || (isInputElement(element) && ["submit", "image", "button", "reset"].includes(element.type))) {
+    element.click();
+    return;
+  }
+  if (!isInputElement(element) || !element.form) return;
+  const controls = Array.from(element.form.elements) as HTMLElement[];
+  const submitter = controls.find((control) =>
+    (isButtonElement(control) && control.type === "submit") || control.matches("input[type='submit'],input[type='image']"));
+  if (submitter) {
+    submitter.click();
+    return;
+  }
+  // Without a submit button, browsers submit only a form with a single text field.
+  if (controls.filter((control) => control.matches(textEditableSelector)).length <= 1) element.form.requestSubmit();
 }
 
 function focusAdjacentElement(reverse: boolean, ownerDocument = document): HTMLElement | undefined {
@@ -1086,18 +1284,19 @@ function getKeyboardFocusTarget(element: HTMLElement): HTMLElement | undefined {
   return undefined;
 }
 
-function dispatchKeyboardEvent(element: HTMLElement, type: "keydown" | "keyup", key: "Tab" | "Shift+Tab"): void {
-  const isShiftTab = key === "Shift+Tab";
-  element.dispatchEvent(
+// Returns false when the page handled the key itself.
+function dispatchKeyboardEvent(element: HTMLElement, type: "keydown" | "keyup", agentKey: AgentKey): boolean {
+  const key = agentKey === "Shift+Tab" ? "Tab" : agentKey;
+  return element.dispatchEvent(
     new KeyboardEvent(type, {
       bubbles: true,
       cancelable: true,
       composed: true,
-      key: "Tab",
-      code: "Tab",
-      keyCode: 9,
-      which: 9,
-      shiftKey: isShiftTab
+      key,
+      code: key,
+      keyCode: KEY_CODES[key],
+      which: KEY_CODES[key],
+      shiftKey: agentKey === "Shift+Tab"
     })
   );
 }
@@ -1404,7 +1603,7 @@ function describeElement(element: HTMLElement): string {
   return `"${label}"`;
 }
 
-function activateElement(element: HTMLElement): void {
+function activateElement(element: HTMLElement, checked = true): void {
   const target = getBestActivationTarget(element);
   const surface = getChoiceClickSurface(target);
   prepareElement(surface);
@@ -1413,8 +1612,11 @@ function activateElement(element: HTMLElement): void {
     if (surface !== target) target.focus({ preventScroll: true });
     dispatchPointerSequence(surface);
     target.click();
-    setNativeChecked(target, true);
-    dispatchFormEvents(target);
+    // The click itself reports the change, unless the page prevented it.
+    if (target.checked !== checked) {
+      setNativeChecked(target, checked);
+      dispatchFormEvents(target);
+    }
     return;
   }
 
@@ -1428,7 +1630,8 @@ function getChoiceClickSurface(element: HTMLElement): HTMLElement {
     && !label.closest('[inert],[aria-hidden="true"],[aria-disabled="true"]')) || element;
 }
 
-function isAlreadySelectedChoice(element: HTMLElement): boolean {
+// Undefined when the element is not something that can be selected.
+function getChoiceState(element: HTMLElement): boolean | undefined {
   if (isInputElement(element) && (element.type === "checkbox" || element.type === "radio")) {
     return element.checked;
   }
@@ -1438,7 +1641,8 @@ function isAlreadySelectedChoice(element: HTMLElement): boolean {
     return nestedChoice.checked;
   }
 
-  return element.getAttribute("aria-checked") === "true" || element.getAttribute("aria-selected") === "true";
+  const state = element.getAttribute("aria-checked") ?? element.getAttribute("aria-selected");
+  return state === "true" ? true : state === "false" ? false : undefined;
 }
 
 function getBestActivationTarget(element: HTMLElement): HTMLElement {
@@ -1464,10 +1668,12 @@ function prepareElement(element: HTMLElement): void {
   element.focus({ preventScroll: true });
 }
 
-function dispatchPointerSequence(element: HTMLElement): void {
+function dispatchPointerSequence(element: HTMLElement, point?: { clientX: number; clientY: number }): void {
   const rect = element.getBoundingClientRect();
-  const clientX = rect.left + Math.max(1, rect.width / 2);
-  const clientY = rect.top + Math.max(1, rect.height / 2);
+  const { clientX, clientY } = point || {
+    clientX: rect.left + Math.max(1, rect.width / 2),
+    clientY: rect.top + Math.max(1, rect.height / 2)
+  };
   const eventInit: MouseEventInit = {
     bubbles: true,
     cancelable: true,
@@ -1599,7 +1805,7 @@ function getRootBoundaryElement(element: HTMLElement): HTMLElement | undefined {
   return undefined;
 }
 
-function getDeepActiveElement(ownerDocument = document): HTMLElement | undefined {
+export function getDeepActiveElement(ownerDocument = document): HTMLElement | undefined {
   const activeElement = ownerDocument.activeElement;
   if (!isHtmlElement(activeElement)) {
     return undefined;
