@@ -1,11 +1,12 @@
 import {
   MODEL_TRANSPORT_HEARTBEAT_MS,
-  MODEL_TRANSPORT_PORT_NAME,
+  getModelTransportPortName,
   readRetryHeaders,
   type BackgroundToModelTransportMessage,
   type ModelTransportCancelRequest,
   type ModelTransportToBackgroundMessage,
 } from "../shared/modelTransport";
+import { getPanelWindowId } from "./panelWindow";
 import { readPdfPages } from "./pdfPages";
 
 const RECONNECT_DELAY_MS = 250;
@@ -22,7 +23,7 @@ export function connectModelTransport(): () => void {
 
     let port: chrome.runtime.Port;
     try {
-      port = chrome.runtime.connect({ name: MODEL_TRANSPORT_PORT_NAME });
+      port = chrome.runtime.connect({ name: getModelTransportPortName(getPanelWindowId()) });
     } catch {
       reconnectTimer = window.setTimeout(connect, RECONNECT_DELAY_MS);
       return;

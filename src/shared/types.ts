@@ -555,6 +555,9 @@ export interface ChatSendOptions {
   threadId?: string;
 }
 
+// Names the browser window whose side panel sends or receives the message.
+export type WindowScoped<T> = T & { windowId?: number };
+
 export type SidePanelToBackgroundMessage =
   | {
       type: "SIDEPANEL_SEND_CHAT";

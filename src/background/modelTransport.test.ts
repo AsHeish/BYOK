@@ -116,6 +116,19 @@ describe("side-panel model transport broker", () => {
     currentPort = undefined;
   });
 
+  it("uses the panel of the window that runs the task", async () => {
+    currentPort = connectPort(`${MODEL_TRANSPORT_PORT_NAME}:1`);
+    const otherPort = connectPort(`${MODEL_TRANSPORT_PORT_NAME}:2`);
+    const requestPromise = requestModelThroughSidePanel(createRequest(), 1);
+    const request = getFetchRequest(currentPort);
+    expect(otherPort.postMessage).not.toHaveBeenCalled();
+
+    otherPort.disconnects.emit();
+    const response = { ok: true, status: 200, statusText: "OK", responseText: "answer" };
+    currentPort.messages.emit({ type: "MODEL_TRANSPORT_RESULT", requestId: request.requestId, response });
+    await expect(requestPromise).resolves.toEqual(response);
+  });
+
   it("waits for the side-panel transport to reconnect before starting a request", async () => {
     const requestPromise = requestModelThroughSidePanel(createRequest());
 
@@ -162,8 +175,8 @@ describe("side-panel model transport broker", () => {
   });
 });
 
-function connectPort(): MockPort {
-  const mockPort = createMockPort();
+function connectPort(name?: string): MockPort {
+  const mockPort = createMockPort(name);
   connections.emit(mockPort.port);
   return mockPort;
 }
@@ -191,12 +204,12 @@ function getFetchRequest(mockPort: MockPort): {
   return message;
 }
 
-function createMockPort(): MockPort {
+function createMockPort(name = MODEL_TRANSPORT_PORT_NAME): MockPort {
   const messages = createMockEvent<(message: unknown) => void>();
   const disconnects = createMockEvent<() => void>();
   const postMessage = vi.fn();
   const port = {
-    name: MODEL_TRANSPORT_PORT_NAME,
+    name,
     postMessage,
     onMessage: messages,
     onDisconnect: disconnects,

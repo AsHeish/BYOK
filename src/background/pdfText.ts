@@ -13,9 +13,9 @@ export interface PdfTextExtraction {
   warning?: string;
 }
 
-export async function extractPdfText(bytes: Uint8Array, signal: AbortSignal): Promise<PdfTextExtraction> {
+export async function extractPdfText(bytes: Uint8Array, signal: AbortSignal, windowId?: number): Promise<PdfTextExtraction> {
   try {
-    return await extractPdfTextWithPdfJs(bytes, signal);
+    return await extractPdfTextWithPdfJs(bytes, signal, windowId);
   } catch (error) {
     if (signal.aborted) {
       throw new ModelRequestCancelledError();
@@ -26,11 +26,12 @@ export async function extractPdfText(bytes: Uint8Array, signal: AbortSignal): Pr
 }
 
 // PDF.js loads modules on demand, which service workers do not allow, so the side panel runs it.
-async function extractPdfTextWithPdfJs(bytes: Uint8Array, signal: AbortSignal): Promise<PdfTextExtraction> {
+async function extractPdfTextWithPdfJs(bytes: Uint8Array, signal: AbortSignal, windowId?: number): Promise<PdfTextExtraction> {
   const { pageCount, pages } = await readPdfThroughSidePanel(
     bytes,
     { maxPages: MAX_PDF_PAGES, maxChars: MAX_PDF_TEXT_CHARS },
-    AbortSignal.any([signal, AbortSignal.timeout(PDF_READ_TIMEOUT_MS)])
+    AbortSignal.any([signal, AbortSignal.timeout(PDF_READ_TIMEOUT_MS)]),
+    windowId
   );
   const pageTexts = pages
     .map((page, index) => (page ? `Page ${index + 1}: ${page}` : ""))

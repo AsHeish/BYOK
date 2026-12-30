@@ -30,7 +30,8 @@ import type {
   PageSelectionInfo,
   ParallelWorkerStatus,
   RunReport,
-  SidePanelToBackgroundMessage
+  SidePanelToBackgroundMessage,
+  WindowScoped
 } from "../shared/types";
 import { ActionLog } from "./components/ActionLog";
 import { FormReview } from "./components/FormReview";
@@ -39,6 +40,7 @@ import { SettingsPanel } from "./components/SettingsPanel";
 import { UsageDashboard } from "./components/UsageDashboard";
 import { RunHistory } from "./components/RunHistory";
 import { connectModelTransport } from "./modelTransport";
+import { getPanelWindowId, isForThisWindow } from "./panelWindow";
 import { useActivePage } from "./useActivePage";
 
 type View = "chat" | "history" | "settings";
@@ -111,7 +113,8 @@ export function App() {
       })
       .catch(() => undefined);
 
-    const listener = (message: BackgroundToSidePanelMessage) => {
+    const listener = (message: WindowScoped<BackgroundToSidePanelMessage>) => {
+      if (!isForThisWindow(message.windowId)) return;
       if (message.type === "AGENT_LOG") {
         if (!isHiddenActionLog(message.entry.message)) {
           setLogs((current) => [...current, message.entry].slice(-80));
@@ -147,6 +150,9 @@ export function App() {
       if (message.type === "AGENT_THREADS_UPDATED") {
         setThreads(message.threads);
         setActiveThreadId(message.activeThreadId);
+        // Another window can change the chat that is open here.
+        const active = message.threads.find((thread) => thread.id === message.activeThreadId);
+        if (active) setChatMessages(active.messages);
       }
       if (message.type === "AGENT_CONTEXT_PROMPT") {
         setView("chat");
@@ -247,7 +253,7 @@ export function App() {
     const pending = new Set<(approved: boolean) => void>();
     function review(message: { type: string; origin: string; label: string; fields: string[] },
       sender: chrome.runtime.MessageSender, respond: (approved: boolean) => void) {
-      if (message.type !== "FORM_REVIEW" || !sender.tab) return false;
+      if (message.type !== "FORM_REVIEW" || !sender.tab || !isForThisWindow(sender.tab.windowId)) return false;
       const finish = (approved: boolean) => {
         if (!pending.delete(finish)) return;
         respond(approved);
@@ -367,6 +373,7 @@ export function App() {
 
   async function handleDeleteThread(threadId: string) {
     const res = await sendBackgroundMessage({ type: "SIDEPANEL_DELETE_THREAD", threadId });
+    setNotice(getResponseError(res));
     if (res && typeof res === "object") {
       const data = res as { activeThreadId?: string; threads?: ChatThread[]; chatMessages?: AgentChatMessage[] };
       if (data.threads) setThreads(data.threads);
@@ -401,8 +408,9 @@ export function App() {
   }
 
   async function handleClearChat() {
-    await sendBackgroundMessage({ type: "SIDEPANEL_CLEAR_CHAT" });
-    setChatMessages([]);
+    const error = getResponseError(await sendBackgroundMessage({ type: "SIDEPANEL_CLEAR_CHAT" }));
+    setNotice(error);
+    if (!error) setChatMessages([]);
   }
 
   async function handleRerun(task: string) {
@@ -545,7 +553,8 @@ export function App() {
 
 function sendBackgroundMessage(message: SidePanelToBackgroundMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    chrome.runtime.sendMessage(message, (response) => {
+    const scoped: WindowScoped<SidePanelToBackgroundMessage> = { ...message, windowId: getPanelWindowId() };
+    chrome.runtime.sendMessage(scoped, (response) => {
       const error = chrome.runtime.lastError;
       if (error) {
         reject(new Error(error.message));

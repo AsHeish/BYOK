@@ -242,6 +242,7 @@ export async function requestAgentStep(
   messages: ChatMessage[],
   onNotice?: (notice: ModelRequestNotice) => void,
   signal?: AbortSignal,
+  transport?: ModelRequestTransport,
 ): Promise<{ response: AgentModelResponse; usage: ModelUsageEvent }> {
   const endpoint = buildModelEndpoint(settings);
   const requestTimeoutMs = getRequestTimeoutMs(settings);
@@ -277,6 +278,7 @@ export async function requestAgentStep(
         signal: controller.signal,
         includeResponseFormat,
         promptCacheStrategy,
+        transport,
       });
       if (signal?.aborted) {
         throw new ModelRequestCancelledError();
@@ -491,6 +493,7 @@ export async function requestFieldText(
   settings: AgentSettings,
   context: Record<string, unknown>,
   signal: AbortSignal,
+  transport?: ModelRequestTransport,
 ): Promise<{ text: string; usage: ModelUsageEvent }> {
   if (signal.aborted) throw new ModelRequestCancelledError();
   if (settings.jev?.mode !== "fast")
@@ -512,6 +515,7 @@ export async function requestFieldText(
       includeResponseFormat: true,
       promptCacheStrategy: "none",
       maxTokens: 1024,
+      transport,
       messages: [
         {
           role: "system",
@@ -586,6 +590,7 @@ export async function requestFieldText(
 export async function testModelConnection(
   settings: AgentSettings,
   signal?: AbortSignal,
+  transport?: ModelRequestTransport,
 ): Promise<{ ok: true; latencyMs: number }> {
   if (!settings.apiKey.trim() && !isProviderKeyOptional(settings)) {
     throw new ModelClientError("API key is required.");
@@ -610,6 +615,7 @@ export async function testModelConnection(
       signal: controller.signal,
       includeResponseFormat: false,
       promptCacheStrategy: "none",
+      transport,
     });
     if (signal?.aborted) {
       throw new ModelRequestCancelledError();
@@ -659,6 +665,7 @@ export async function requestStreamingText(
   onDelta: (delta: string) => void,
   signal?: AbortSignal,
   onNotice?: (notice: ModelRequestNotice) => void,
+  transport?: ModelRequestTransport,
 ): Promise<{ text: string; usage: ModelUsageEvent }> {
   for (let retries = 0; ; retries += 1) {
     let received = false;
@@ -671,6 +678,7 @@ export async function requestStreamingText(
           onDelta(delta);
         },
         signal,
+        transport,
       );
     } catch (error) {
       // Text already shown cannot be taken back, so only an empty answer is retried.
@@ -751,6 +759,7 @@ async function streamTextOnce(
   messages: ChatMessage[],
   onDelta: (delta: string) => void,
   signal?: AbortSignal,
+  transport?: ModelRequestTransport,
 ): Promise<{ text: string; usage: ModelUsageEvent }> {
   if (signal?.aborted) {
     throw new ModelRequestCancelledError();
@@ -951,6 +960,7 @@ async function sendModelRequest(args: {
   maxTokens?: number;
   stream?: boolean;
   onChunk?: (chunk: string) => void;
+  transport?: ModelRequestTransport;
 }): Promise<ModelHttpResponse> {
   const { api } = args.endpoint;
   const reasoningModel = isOpenAiReasoningModel(args.settings.model);
@@ -1048,8 +1058,9 @@ async function sendModelRequest(args: {
 
   const requestBody = JSON.stringify(body);
 
-  if (modelRequestTransport) {
-    return modelRequestTransport({
+  const transport = args.transport || modelRequestTransport;
+  if (transport) {
+    return transport({
       endpoint: args.endpoint.url,
       headers,
       body: requestBody,

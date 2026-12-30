@@ -4,26 +4,29 @@ import { sleep } from "./chromeAsync";
 
 // The browser shows a bar while the debugger is attached, which moves the page.
 const ATTACH_LAYOUT_DELAY_MS = 300;
-const attachedTabs = new Set<number>();
+// Maps each tab to the window whose task attached it.
+const attachedTabs = new Map<number, number | undefined>();
 
-export function registerTrustedInput(onCancelled: () => void): void {
+export function registerTrustedInput(onCancelled: (windowId: number | undefined) => void): void {
   chrome.debugger?.onDetach.addListener(({ tabId }, reason) => {
-    if (tabId === undefined || !attachedTabs.delete(tabId)) return;
-    if (reason === "canceled_by_user") onCancelled();
+    if (tabId === undefined || !attachedTabs.has(tabId)) return;
+    const windowId = attachedTabs.get(tabId);
+    attachedTabs.delete(tabId);
+    if (reason === "canceled_by_user") onCancelled(windowId);
   });
 }
 
 // Must run before the page reports positions, because attaching moves the page.
-export async function attachTrustedInput(tabId: number): Promise<void> {
+export async function attachTrustedInput(tabId: number, windowId: number | undefined): Promise<void> {
   if (attachedTabs.has(tabId)) return;
   await chrome.debugger.attach({ tabId }, "1.3");
-  attachedTabs.add(tabId);
+  attachedTabs.set(tabId, windowId);
   await sleep(ATTACH_LAYOUT_DELAY_MS);
 }
 
-export async function detachTrustedInput(): Promise<void> {
-  const tabIds = [...attachedTabs];
-  attachedTabs.clear();
+export async function detachTrustedInput(windowId: number | undefined): Promise<void> {
+  const tabIds = [...attachedTabs].filter(([, owner]) => owner === windowId).map(([tabId]) => tabId);
+  tabIds.forEach((tabId) => attachedTabs.delete(tabId));
   await Promise.all(tabIds.map((tabId) => chrome.debugger.detach({ tabId }).catch(() => undefined)));
 }
 

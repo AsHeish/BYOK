@@ -1,6 +1,16 @@
 export const MODEL_TRANSPORT_PORT_NAME = "byok-model-transport";
 export const MODEL_TRANSPORT_HEARTBEAT_MS = 10_000;
 
+export function getModelTransportPortName(windowId?: number): string {
+  return windowId === undefined
+    ? MODEL_TRANSPORT_PORT_NAME
+    : `${MODEL_TRANSPORT_PORT_NAME}:${windowId}`;
+}
+
+export function isModelTransportPortName(name: string): boolean {
+  return name === MODEL_TRANSPORT_PORT_NAME || name.startsWith(`${MODEL_TRANSPORT_PORT_NAME}:`);
+}
+
 export interface ModelTransportFetchRequest {
   type: "MODEL_TRANSPORT_FETCH";
   requestId: string;

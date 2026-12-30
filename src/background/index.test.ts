@@ -1947,3 +1947,85 @@ describe("repeated actions that change nothing", () => {
     expect(requests("llm").at(-1)!.body).toContain("Repeating them will end the task");
   }, 15_000);
 });
+
+describe("tasks in several windows", () => {
+  const settings: AgentSettings = {
+    ...DEFAULT_SETTINGS,
+    apiKey: "llm-key",
+    apiBaseUrl: "https://llm.example/v1",
+    jev: { mode: "off", apiKey: "" },
+  };
+  type State = { running: boolean; activeThreadId: string; chatMessages: Array<{ content: string }> };
+  type Listener = { addListener: ReturnType<typeof vi.fn> };
+  let windowRemoved: (windowId: number) => void;
+
+  const sendFrom = (windowId: number, message: SidePanelToBackgroundMessage) =>
+    send(Object.assign({ windowId }, message));
+  const stateOf = (windowId: number) =>
+    sendFrom(windowId, { type: "SIDEPANEL_GET_STATE" }) as Promise<State>;
+  const runIn = (windowId: number, task: string, threadId?: string) =>
+    sendFrom(windowId, { type: "SIDEPANEL_RUN_TASK", task, settings, options: { threadId } });
+  const signalOf = (windowId: number) =>
+    mocks.transport.mock.calls.find(([, id]) => id === windowId)?.[0].signal as AbortSignal | undefined;
+
+  // The tab of each window has the same ID as the window.
+  beforeEach(async () => {
+    const api = (globalThis as unknown as { chrome: Record<string, Record<string, unknown>> }).chrome;
+    api.windows = { onRemoved: { addListener: vi.fn() } };
+    api.tabs.get = vi.fn(async (id: number) => ({ ...tab, id, windowId: id }));
+    mocks.activeTab.mockImplementation(async (windowId: number) => ({ ...tab, id: windowId, windowId }));
+    mocks.transport.mockImplementation((request: ModelHttpRequest) =>
+      new Promise((_resolve, reject) =>
+        request.signal.addEventListener("abort", () => reject(new DOMException("Stopped", "AbortError")))));
+    await import("./index");
+    windowRemoved = (api.windows.onRemoved as Listener).addListener.mock.calls[0][0];
+  });
+
+  async function runBoth() {
+    await stateOf(1);
+    await stateOf(2);
+    await runIn(1, "First task");
+    await runIn(2, "Second task");
+    await vi.waitFor(() => {
+      expect(signalOf(1)).toBeDefined();
+      expect(signalOf(2)).toBeDefined();
+    });
+  }
+
+  it("runs both tasks and keeps their chats and messages apart", async () => {
+    await runBoth();
+    const [first, second] = [await stateOf(1), await stateOf(2)];
+    expect([first.running, second.running]).toEqual([true, true]);
+    expect(first.chatMessages.map((message) => message.content)).toEqual(["First task"]);
+    expect(second.chatMessages.map((message) => message.content)).toEqual(["Second task"]);
+    expect(first.activeThreadId).not.toBe(second.activeThreadId);
+    expect(mocks.notify.mock.calls.every(([message]) => [1, 2].includes(message.windowId))).toBe(true);
+  });
+
+  it("stops only the task of the window that asked", async () => {
+    await runBoth();
+    await sendFrom(2, { type: "SIDEPANEL_STOP_TASK" });
+    expect(signalOf(2)!.aborted).toBe(true);
+    expect(signalOf(1)!.aborted).toBe(false);
+    expect((await stateOf(1)).running).toBe(true);
+    expect((await stateOf(2)).running).toBe(false);
+  });
+
+  it("stops the task of a closed window only", async () => {
+    await runBoth();
+    windowRemoved(1);
+    expect(signalOf(1)!.aborted).toBe(true);
+    expect((await stateOf(2)).running).toBe(true);
+  });
+
+  it("uses a new chat when the chat has a task in another window", async () => {
+    await runIn(1, "First task");
+    const { activeThreadId } = await stateOf(1);
+    await runIn(2, "Second task", activeThreadId);
+    await vi.waitFor(() => expect(signalOf(2)).toBeDefined());
+    expect((await stateOf(2)).activeThreadId).not.toBe(activeThreadId);
+    expect((await stateOf(1)).chatMessages).toHaveLength(1);
+    expect(await sendFrom(2, { type: "SIDEPANEL_DELETE_THREAD", threadId: activeThreadId }))
+      .toMatchObject({ ok: false });
+  });
+});

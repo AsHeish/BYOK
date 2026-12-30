@@ -33,6 +33,7 @@ A minimal Manifest V3 Chrome/Edge side-panel extension that runs a bring-your-ow
 |   |   |   |-- TaskRunner.tsx
 |   |   |   `-- UsageDashboard.tsx
 |   |   |-- main.tsx
+|   |   |-- panelWindow.ts
 |   |   |-- pdfPages.ts
 |   |   `-- styles.css
 |   `-- shared
@@ -237,6 +238,17 @@ The chat shows user requests, final Markdown answers, page and PDF summaries, an
 On the first request, one model call receives the recent conversation and current browser observation, then returns `mode: "chat"` with a direct answer or `mode: "browser"` with the first browser action. This avoids a separate classification request. Browser-task continuations and later agent steps stay in browser mode. While work is running, the chat lists the latest steps in plain words; the full operational log is in **Activity log and usage** below the message box. Pointing at a step in either list, or focusing it with the keyboard, highlights its control on the page. The line below the steps says whether the agent is deciding, working, or waiting for approval. Pressing Enter does not send a message while a task runs, because that would cancel the task. The composer Send button becomes Stop for the full active task; Stop aborts the model HTTP request immediately and cancels the remaining task without creating an error reply.
 
 When a request fails or the step limit is reached, **Continue from this page** starts a new run on the same tab with the requirements, evidence, and findings collected so far. Only the latest unfinished run is kept, in memory. If the service worker has restarted, the task starts again from the beginning.
+
+## Several Windows
+
+Each browser window runs its own task, so you can start a task in one window while another window works. Open the side panel in each window. Stop, status, logs, usage, and form approval apply only to the window of that panel. A second window starts with an empty chat.
+
+- Windows share settings, chats, past tasks, staged files, and the message draft. Clear staged files before you start an unrelated task.
+- If a chat has a running task in another window, a new task in that chat starts a new chat.
+- A tab belongs to one task. A tab that you drag to another window leaves its task, and the task stops when no tab is left.
+- Closing a window stops its task.
+- Keep each panel open. Do not minimize a window whose task needs screenshots.
+- Tasks that run at the same time share the rate limits of your API key.
 
 ## Form Approval
 

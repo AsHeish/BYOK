@@ -1,7 +1,8 @@
 import { bytesToDataUrl } from "../shared/fileData";
 import { createId } from "../shared/ids";
 import {
-  MODEL_TRANSPORT_PORT_NAME,
+  getModelTransportPortName,
+  isModelTransportPortName,
   type BackgroundToModelTransportMessage,
   type ModelTransportFetchRequest,
   type ModelTransportFetchResult,
@@ -11,7 +12,7 @@ import {
   type PdfPages,
   type PdfReadLimits,
 } from "../shared/modelTransport";
-import type { ModelHttpRequest, ModelRequestTransport } from "./modelClient";
+import type { ModelHttpRequest, ModelHttpResponse } from "./modelClient";
 
 type TransportRequest = ModelTransportFetchRequest | ModelTransportReadPdfRequest;
 type TransportResult = ModelTransportFetchResult | ModelTransportPdfResult;
@@ -32,7 +33,7 @@ const pendingPortConnections = new Set<(port: chrome.runtime.Port) => void>();
 
 export function registerModelTransportBroker(): void {
   chrome.runtime.onConnect.addListener((port) => {
-    if (port.name !== MODEL_TRANSPORT_PORT_NAME) {
+    if (!isModelTransportPortName(port.name)) {
       return;
     }
 
@@ -53,9 +54,10 @@ export function registerModelTransportBroker(): void {
   });
 }
 
-export const requestModelThroughSidePanel: ModelRequestTransport = (
+export const requestModelThroughSidePanel = (
   request: ModelHttpRequest,
-) =>
+  windowId?: number,
+): Promise<ModelHttpResponse> =>
   requestThroughSidePanel(
     {
       type: "MODEL_TRANSPORT_FETCH",
@@ -67,12 +69,14 @@ export const requestModelThroughSidePanel: ModelRequestTransport = (
     },
     request.signal,
     request.onChunk,
+    windowId,
   ).then((result) => (result as ModelTransportFetchResult).response);
 
 export async function readPdfThroughSidePanel(
   bytes: Uint8Array,
   limits: PdfReadLimits,
   signal: AbortSignal,
+  windowId?: number,
 ): Promise<PdfPages> {
   const result = await requestThroughSidePanel(
     {
@@ -82,6 +86,8 @@ export async function readPdfThroughSidePanel(
       ...limits,
     },
     signal,
+    undefined,
+    windowId,
   );
   return (result as ModelTransportPdfResult).pdf;
 }
@@ -90,12 +96,17 @@ function requestThroughSidePanel(
   request: TransportRequest,
   signal: AbortSignal,
   onChunk?: (chunk: string) => void,
+  windowId?: number,
 ): Promise<TransportResult> {
   if (signal.aborted) {
     return Promise.reject(createAbortError());
   }
 
-  const port = connectedPorts.at(-1);
+  // A panel ends its requests when it closes, so each window uses its own panel if that is open.
+  const portName = getModelTransportPortName(windowId);
+  const port =
+    connectedPorts.filter((candidate) => candidate.name === portName).at(-1) ||
+    connectedPorts.at(-1);
   if (!port) {
     return waitForConnectedPort(signal)
       .then((connectedPort) => requestThroughPort(connectedPort, request, signal, onChunk));

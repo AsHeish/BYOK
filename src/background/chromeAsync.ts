@@ -1,8 +1,9 @@
 import type { BackgroundToContentMessage } from "../shared/types";
 
-export function getActiveTab(): Promise<chrome.tabs.Tab | undefined> {
+export function getActiveTab(windowId?: number): Promise<chrome.tabs.Tab | undefined> {
   return new Promise((resolve, reject) => {
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    const scope = windowId === undefined ? { currentWindow: true } : { windowId };
+    chrome.tabs.query({ active: true, ...scope }, (tabs) => {
       const error = chrome.runtime.lastError;
       if (error) {
         reject(new Error(error.message));

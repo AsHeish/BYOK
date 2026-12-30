@@ -23,7 +23,7 @@ describe("PDF text extraction", () => {
     });
 
     expect(
-      await extractPdfText(PLAIN_PDF, new AbortController().signal),
+      await extractPdfText(PLAIN_PDF, new AbortController().signal, 7),
     ).toEqual({
       text: "Page 1: Invoice total 420\nPage 3: Due in May",
       pageCount: 30,
@@ -34,6 +34,7 @@ describe("PDF text extraction", () => {
       PLAIN_PDF,
       { maxPages: 20, maxChars: 30_000 },
       expect.any(AbortSignal),
+      7,
     );
   });
 
