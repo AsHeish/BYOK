@@ -9,6 +9,7 @@ import {
   notifySidePanel as sendToSidePanels,
   sendTabMessage,
   sleep,
+  holdPageTimeouts,
   tryInjectContentScript,
 } from "./chromeAsync";
 import {
@@ -26,10 +27,25 @@ import {
   type ModelHttpResponse,
   type ModelRequestNotice,
 } from "./modelClient";
-import { addEmbeddedFrames, addFrameDocuments, listEmbeddedFrames } from "./frames";
+import {
+  addEmbeddedFrames,
+  addFrameDocuments,
+  listEmbeddedFrames,
+} from "./frames";
 import { createLoopGuard } from "./loopGuard";
-import { attachTrustedInput, detachTrustedInput, registerTrustedInput, sendTrustedInput } from "./trustedInput";
-import { getActionFrameId, parseElementId, toFrameLocalAction } from "../shared/frames";
+import { describePageChange } from "./pageChange";
+import {
+  attachTrustedInput,
+  detachTrustedInput,
+  registerTrustedInput,
+  sendTrustedInput,
+} from "./trustedInput";
+import {
+  getActionFrameId,
+  parseElementId,
+  toFrameElementId,
+  toFrameLocalAction,
+} from "../shared/frames";
 import {
   registerModelTransportBroker,
   requestModelThroughSidePanel,
@@ -56,6 +72,7 @@ import { describeStep } from "../shared/stepText";
 import {
   advanceDomStability,
   NAVIGATION_SETTLEMENT_OPTIONS,
+  isPageTimeout,
   needsAutomaticDomSettlement,
   waitForDomSettlement,
   type DomSettlementSample,
@@ -134,7 +151,11 @@ import type {
   WindowScoped,
 } from "../shared/types";
 
-type ContextPrompt = { prompt: string; selection?: PageSelectionInfo; autoSend?: boolean };
+type ContextPrompt = {
+  prompt: string;
+  selection?: PageSelectionInfo;
+  autoSend?: boolean;
+};
 
 interface RunningSession {
   taskId: string;
@@ -222,6 +243,7 @@ const MAX_WAIT_TIMEOUT_MS = 15_000;
 const WAIT_POLL_INTERVAL_MS = 200;
 const DOM_STABLE_SAMPLE_COUNT = 3;
 const POST_WAIT_DELAY_MS = 450;
+const STEPS_BEFORE_LEDGER_REMINDER = 6;
 const TRUSTED_INPUT_DELAY_MS = 120;
 const STUCK_STEPS_BEFORE_SCREENSHOT = 2;
 const MAX_AUTO_SCREENSHOTS_PER_RUN = 3;
@@ -295,7 +317,9 @@ function registerContextMenusSafely(): void {
 
 if (chrome.contextMenus?.onClicked) {
   chrome.contextMenus.onClicked.addListener((info, tab) => {
-    const selectionText = String(info.selectionText || "").trim().slice(0, 6_000);
+    const selectionText = String(info.selectionText || "")
+      .trim()
+      .slice(0, 6_000);
     const pageUrl = String(info.pageUrl || tab?.url || "");
     const pageTitle = String(tab?.title || "");
     const selection: PageSelectionInfo | undefined = selectionText
@@ -306,7 +330,8 @@ if (chrome.contextMenus?.onClicked) {
     let autoSend = false;
     switch (info.menuItemId) {
       case CONTEXT_MENU_IDS.SUMMARIZE_SELECTION:
-        prompt = "Summarize the selected text concisely with key bullet points.";
+        prompt =
+          "Summarize the selected text concisely with key bullet points.";
         autoSend = true;
         break;
       case CONTEXT_MENU_IDS.EXPLAIN_SELECTION:
@@ -336,7 +361,11 @@ if (chrome.contextMenus?.onClicked) {
     } else {
       void openSidePanelInLastFocusedWindow();
     }
-    getWindowAgent(tab?.windowId).offerContextPrompt({ prompt, selection, autoSend });
+    getWindowAgent(tab?.windowId).offerContextPrompt({
+      prompt,
+      selection,
+      autoSend,
+    });
   });
 }
 
@@ -352,11 +381,16 @@ chrome.commands.onCommand.addListener((command) => {
 
 chrome.runtime.onMessage.addListener(
   (
-    message: WindowScoped<SidePanelToBackgroundMessage> | { type: "FORM_REVIEW" },
-    _sender,
+    message:
+      | WindowScoped<SidePanelToBackgroundMessage>
+      | { type: "FORM_REVIEW" },
+    sender,
     sendResponse,
   ) => {
-    if (message.type === "FORM_REVIEW") return false;
+    if (message.type === "FORM_REVIEW") {
+      if (sender.tab?.id !== undefined) holdPageTimeouts(sender.tab.id);
+      return false;
+    }
     void getWindowAgent(message.windowId)
       .handleRuntimeMessage(message)
       .then(sendResponse)
@@ -367,7 +401,9 @@ chrome.runtime.onMessage.addListener(
   },
 );
 
-registerTrustedInput((windowId) => windowAgents.get(windowId)?.disableTrustedInput());
+registerTrustedInput((windowId) =>
+  windowAgents.get(windowId)?.disableTrustedInput(),
+);
 
 chrome.tabs.onCreated.addListener((tab) => {
   for (const agent of windowAgents.values()) agent.handleTabCreated(tab);
@@ -462,10 +498,15 @@ function addChatThread(initial: Partial<ChatThread> = {}): ChatThread {
 function chooseInitialThread(): string {
   const isOpen = (threadId: string) =>
     [...windowAgents.values()].some((agent) => agent.hasThreadOpen(threadId));
-  if (!isOpen(lastActiveThreadId) && chatThreads.some((thread) => thread.id === lastActiveThreadId)) {
+  if (
+    !isOpen(lastActiveThreadId) &&
+    chatThreads.some((thread) => thread.id === lastActiveThreadId)
+  ) {
     return lastActiveThreadId;
   }
-  const empty = chatThreads.find((thread) => thread.messages.length === 0 && !isOpen(thread.id));
+  const empty = chatThreads.find(
+    (thread) => thread.messages.length === 0 && !isOpen(thread.id),
+  );
   return (empty || addChatThread()).id;
 }
 
@@ -490,7 +531,9 @@ type WindowAgent = ReturnType<typeof createWindowAgent>;
 function createWindowAgent(windowId: number | undefined) {
   let runningSession: RunningSession | undefined;
   let pendingTabAdoptions: Promise<unknown> = Promise.resolve();
-  let interrupted: Pick<RunningSession, "taskId" | "activeTabId" | "instruction" | "run"> | undefined;
+  let interrupted:
+    | Pick<RunningSession, "taskId" | "activeTabId" | "instruction" | "run">
+    | undefined;
   let directChatTaskId: string | undefined;
   let activeTaskAbortController: AbortController | undefined;
   let pendingChatContinuation:
@@ -515,7 +558,10 @@ function createWindowAgent(windowId: number | undefined) {
     disableTrustedInput(): void {
       if (!runningSession) return;
       runningSession.trustedInputUnavailable = true;
-      appendLog("info", "Real input was turned off in the browser. This task continues with simulated input.");
+      appendLog(
+        "info",
+        "Real input was turned off in the browser. This task continues with simulated input.",
+      );
     },
     stopForClosedWindow(): void {
       if (isBusy()) stopCurrentTask("The browser window was closed.");
@@ -524,12 +570,18 @@ function createWindowAgent(windowId: number | undefined) {
     ownsTab: (tabId: number) =>
       Boolean(runningSession?.tabs.some((tab) => tab.tabId === tabId)),
     logDownload(download: chrome.downloads.DownloadItem): void {
-      appendLog("success", `Download complete: ${formatDownloadForLog(download)}`);
+      appendLog(
+        "success",
+        `Download complete: ${formatDownloadForLog(download)}`,
+      );
     },
   };
 
   function notifySidePanel(message: BackgroundToSidePanelMessage): void {
-    sendToSidePanels({ ...message, windowId } satisfies WindowScoped<BackgroundToSidePanelMessage>);
+    sendToSidePanels({
+      ...message,
+      windowId,
+    } satisfies WindowScoped<BackgroundToSidePanelMessage>);
   }
 
   function requestModel(request: ModelHttpRequest): Promise<ModelHttpResponse> {
@@ -542,26 +594,36 @@ function createWindowAgent(windowId: number | undefined) {
   }
 
   function getOtherAgents(): WindowAgent[] {
-    return [...windowAgents].filter(([id]) => id !== windowId).map(([, agent]) => agent);
+    return [...windowAgents]
+      .filter(([id]) => id !== windowId)
+      .map(([, agent]) => agent);
   }
 
   function isThreadBusyElsewhere(threadId: string): boolean {
-    return getOtherAgents().some((agent) => agent.isBusy() && agent.hasThreadOpen(threadId));
+    return getOtherAgents().some(
+      (agent) => agent.isBusy() && agent.hasThreadOpen(threadId),
+    );
   }
 
   function getChatMessages(): AgentChatMessage[] {
-    return chatThreads.find((thread) => thread.id === activeThreadId)?.messages || [];
+    return (
+      chatThreads.find((thread) => thread.id === activeThreadId)?.messages || []
+    );
   }
 
   function openThreadForTask(threadId: string | undefined): void {
     if (threadId && threadId !== activeThreadId) {
       // The panel can show an empty chat that was lost when the service worker restarted.
-      if (!chatThreads.some((thread) => thread.id === threadId)) addChatThread({ id: threadId });
+      if (!chatThreads.some((thread) => thread.id === threadId))
+        addChatThread({ id: threadId });
       selectActiveThread(threadId);
     }
     if (isThreadBusyElsewhere(activeThreadId)) {
       selectActiveThread(addChatThread().id);
-      appendLog("info", "This chat has a task in another window, so the new task uses a new chat.");
+      appendLog(
+        "info",
+        "This chat has a task in another window, so the new task uses a new chat.",
+      );
     }
   }
 
@@ -619,7 +681,12 @@ function createWindowAgent(windowId: number | undefined) {
           };
         }
         openThreadForTask(message.options?.threadId);
-        void startTask(message.message, "chat", message.settings, message.options);
+        void startTask(
+          message.message,
+          "chat",
+          message.settings,
+          message.options,
+        );
         return { ok: true };
 
       case "SIDEPANEL_RUN_TASK":
@@ -636,10 +703,7 @@ function createWindowAgent(windowId: number | undefined) {
 
       case "SIDEPANEL_TEST_MODEL_CONNECTION":
         return message.target === "jev"
-          ? testJevConnection(
-              message.settings.jev?.apiKey || "",
-              requestModel,
-            )
+          ? testJevConnection(message.settings.jev?.apiKey || "", requestModel)
           : testModelConnection(message.settings, undefined, requestModel);
 
       case "SIDEPANEL_STOP_TASK":
@@ -655,8 +719,14 @@ function createWindowAgent(windowId: number | undefined) {
 
       case "SIDEPANEL_FOCUS_TAB": {
         const session = runningSession;
-        if (!session || !session.tabs.some((tab) => tab.tabId === message.tabId)) {
-          return { ok: false, error: "Tab is not owned by the current agent run." };
+        if (
+          !session ||
+          !session.tabs.some((tab) => tab.tabId === message.tabId)
+        ) {
+          return {
+            ok: false,
+            error: "Tab is not owned by the current agent run.",
+          };
         }
         await chrome.tabs.update(message.tabId, { active: true });
         if (typeof session.windowId === "number") {
@@ -670,8 +740,9 @@ function createWindowAgent(windowId: number | undefined) {
           windowId === undefined ? { currentWindow: true } : { windowId },
         );
         const tabs: OpenTabInfo[] = allTabs
-          .filter((t): t is chrome.tabs.Tab & { id: number; url: string } =>
-            typeof t.id === "number" && isSupportedTabUrl(t.url),
+          .filter(
+            (t): t is chrome.tabs.Tab & { id: number; url: string } =>
+              typeof t.id === "number" && isSupportedTabUrl(t.url),
           )
           .map((t) => ({
             tabId: t.id,
@@ -712,7 +783,12 @@ function createWindowAgent(windowId: number | undefined) {
         selectActiveThread(message.threadId);
         await persistActiveChatThreads();
         emitThreadsUpdate();
-        return { ok: true, activeThreadId, threads: chatThreads, chatMessages: getChatMessages() };
+        return {
+          ok: true,
+          activeThreadId,
+          threads: chatThreads,
+          chatMessages: getChatMessages(),
+        };
       }
 
       case "SIDEPANEL_CREATE_THREAD": {
@@ -720,7 +796,12 @@ function createWindowAgent(windowId: number | undefined) {
         selectActiveThread(addChatThread({ title }).id);
         await persistActiveChatThreads();
         emitThreadsUpdate();
-        return { ok: true, activeThreadId, threads: chatThreads, chatMessages: getChatMessages() };
+        return {
+          ok: true,
+          activeThreadId,
+          threads: chatThreads,
+          chatMessages: getChatMessages(),
+        };
       }
 
       case "SIDEPANEL_RENAME_THREAD": {
@@ -739,20 +820,34 @@ function createWindowAgent(windowId: number | undefined) {
 
       case "SIDEPANEL_DELETE_THREAD": {
         if (isThreadBusyElsewhere(message.threadId)) {
-          return { ok: false, error: "A task in another window uses this chat. Stop that task first." };
+          return {
+            ok: false,
+            error:
+              "A task in another window uses this chat. Stop that task first.",
+          };
         }
         chatThreads = chatThreads.filter((t) => t.id !== message.threadId);
         if (chatThreads.length === 0) addChatThread();
-        if (activeThreadId === message.threadId) activeThreadId = chatThreads[0].id;
+        if (activeThreadId === message.threadId)
+          activeThreadId = chatThreads[0].id;
         pendingChatContinuation = undefined;
         await persistActiveChatThreads();
         emitThreadsUpdate();
-        return { ok: true, activeThreadId, threads: chatThreads, chatMessages: getChatMessages() };
+        return {
+          ok: true,
+          activeThreadId,
+          threads: chatThreads,
+          chatMessages: getChatMessages(),
+        };
       }
 
       case "SIDEPANEL_CLEAR_CHAT":
         if (isThreadBusyElsewhere(activeThreadId)) {
-          return { ok: false, error: "A task in another window uses this chat. Stop that task first." };
+          return {
+            ok: false,
+            error:
+              "A task in another window uses this chat. Stop that task first.",
+          };
         }
         pendingChatContinuation = undefined;
         setChatMessages([]);
@@ -791,8 +886,10 @@ function createWindowAgent(windowId: number | undefined) {
     settings: AgentSettings,
     options?: ChatSendOptions,
   ): Promise<void> {
-    const checkpoint = options?.retryRunId && interrupted?.taskId === options.retryRunId
-      ? interrupted : undefined;
+    const checkpoint =
+      options?.retryRunId && interrupted?.taskId === options.retryRunId
+        ? interrupted
+        : undefined;
     const submittedTask = checkpoint?.run.task || task.trim();
     if (!submittedTask) {
       appendLog("warning", "Enter a task first.");
@@ -807,17 +904,20 @@ function createWindowAgent(windowId: number | undefined) {
     const taskAbortController = new AbortController();
     activeTaskAbortController = taskAbortController;
     const priorChatMessages = getChatMessages().slice();
-    const continuation = source === "chat" ? pendingChatContinuation : undefined;
+    const continuation =
+      source === "chat" ? pendingChatContinuation : undefined;
     const allowChatMode = source === "chat" && !continuation && !checkpoint;
     const selectionBlock = options?.selection?.text?.trim()
       ? `\n\n[User-selected text from ${options.selection.title || options.selection.url}]:\n"""\n${options.selection.text.trim().slice(0, 6_000)}\n"""`
       : "";
     const enrichedTask = `${submittedTask}${selectionBlock}`;
-    const agentInstruction = checkpoint?.instruction || (continuation
-      ? buildContinuationInstruction(continuation, enrichedTask)
-      : source === "chat"
-        ? buildContextualChatInstruction(priorChatMessages, enrichedTask)
-        : enrichedTask);
+    const agentInstruction =
+      checkpoint?.instruction ||
+      (continuation
+        ? buildContinuationInstruction(continuation, enrichedTask)
+        : source === "chat"
+          ? buildContextualChatInstruction(priorChatMessages, enrichedTask)
+          : enrichedTask);
     if (source === "chat") {
       pendingChatContinuation = undefined;
     }
@@ -835,10 +935,16 @@ function createWindowAgent(windowId: number | undefined) {
         (windowId === undefined || t.windowId === windowId)
       ) {
         extraTabsToAdopt.push(t);
-        referencedTabMeta.push({ title: t.title || t.url || "", url: t.url || "" });
+        referencedTabMeta.push({
+          title: t.title || t.url || "",
+          url: t.url || "",
+        });
       }
     }
-    const userImages: AgentChatAttachment[] = (options?.images || []).slice(0, 4);
+    const userImages: AgentChatAttachment[] = (options?.images || []).slice(
+      0,
+      4,
+    );
 
     appendChatMessage("user", submittedTask, "message", taskId, {
       attachments: userImages.map((img) => ({
@@ -869,12 +975,17 @@ function createWindowAgent(windowId: number | undefined) {
         historyDisabledRunIds.add(taskId);
       }
 
-      const tab = checkpoint ? await getTabSafely(checkpoint.activeTabId) : await getActiveTab(windowId);
+      const tab = checkpoint
+        ? await getTabSafely(checkpoint.activeTabId)
+        : await getActiveTab(windowId);
       const checkpointMoved =
         checkpoint && windowId !== undefined && tab?.windowId !== windowId;
       if (!tab?.id || !isSupportedTabUrl(tab.url) || checkpointMoved) {
         if (checkpoint) {
-          reportTaskError(taskId, "Reopen the task page and run the original request again.");
+          reportTaskError(
+            taskId,
+            "Reopen the task page and run the original request again.",
+          );
           return;
         }
         if (allowChatMode) {
@@ -922,7 +1033,9 @@ function createWindowAgent(windowId: number | undefined) {
           typeof extraTab.id === "number" &&
           extraTab.id !== tab.id &&
           runningSession.tabs.length < MAX_TRACKED_TABS &&
-          !runningSession.tabs.some((existing) => existing.tabId === extraTab.id)
+          !runningSession.tabs.some(
+            (existing) => existing.tabId === extraTab.id,
+          )
         ) {
           const adopted = addTrackedTab(runningSession, extraTab, "seed");
           appendLog(
@@ -934,29 +1047,41 @@ function createWindowAgent(windowId: number | undefined) {
       await persistRunReport(runningSession.run);
       emitUsage();
       emitStatus();
-      appendLog("info", `Task started on ${new URL(tab.url).hostname} as tab-1.`);
+      appendLog(
+        "info",
+        `Task started on ${new URL(tab.url).hostname} as tab-1.`,
+      );
 
       let previousResult: string | undefined;
       if (checkpoint) {
         const previous = checkpoint.run;
-        runningSession.run.requirements = structuredClone(previous.requirements);
+        runningSession.run.requirements = structuredClone(
+          previous.requirements,
+        );
         runningSession.run.evidence = previous.evidence.slice();
         runningSession.run.findings = previous.findings.slice();
         runningSession.run.extractedData = previous.extractedData?.slice();
         previousResult = [
           "Resuming an unfinished task. Check the current page before acting. Do not repeat completed actions.",
-          ...previous.evidence.slice(-8).map(entry => entry.summary),
+          ...previous.evidence.slice(-8).map((entry) => entry.summary),
           previous.failureReason,
         ].join("\n");
         interrupted = undefined;
       }
       let jevProgress = false;
-      const jevFast = settings.jev?.mode === "fast" && Boolean(settings.jev.apiKey.trim());
+      const jevFast =
+        settings.jev?.mode === "fast" && Boolean(settings.jev.apiKey.trim());
       // A resumed task starts with the LLM, which checks the page before Jev may continue.
       let resumeJev = jevFast && Boolean(checkpoint);
       let unsuccessfulJevReturns = 0;
       const jevHistory: JevHistoryEntry[] = checkpoint
-        ? [{ action: "Earlier unfinished run", url: checkpoint.run.startUrl, result: (previousResult || "").slice(0, 1_200) }]
+        ? [
+            {
+              action: "Earlier unfinished run",
+              url: checkpoint.run.startUrl,
+              result: (previousResult || "").slice(0, 1_200),
+            },
+          ]
         : [];
       if (!checkpoint && jevFast) {
         const outcome = await runJevActionTask(
@@ -972,6 +1097,12 @@ function createWindowAgent(windowId: number | undefined) {
       }
       const completedInputActions = new Set<string>();
       const checkForLoop = createLoopGuard();
+      let beforeLastActions:
+        | { tabId: number; observation: PageObservation }
+        | undefined;
+      let ledgerNotes: string[] = [];
+      let finishedEntries = countFinishedEntries(runningSession.run);
+      let stepsSinceLedgerProgress = 0;
       for (let step = 1; step <= settings.maxSteps; step += 1) {
         if (isStopped(taskId)) {
           break;
@@ -998,6 +1129,19 @@ function createWindowAgent(windowId: number | undefined) {
           "info",
           `Observed ${session.activeTabAlias}: ${observation.title || observation.url}`,
         );
+        const stepNotes = [
+          beforeLastActions?.tabId === session.activeTabId
+            ? describePageChange(beforeLastActions.observation, observation)
+            : "",
+          ...ledgerNotes,
+        ].filter(Boolean);
+        if (stepNotes.length) {
+          previousResult = [previousResult, ...stepNotes]
+            .filter(Boolean)
+            .join("\n");
+        }
+        beforeLastActions = undefined;
+        ledgerNotes = [];
         const stagedFiles = await loadStagedUploadFiles();
         const stagedFile = stagedFiles[0];
         const recentDownloads = await getRecentDownloadsForPrompt(
@@ -1043,7 +1187,10 @@ function createWindowAgent(windowId: number | undefined) {
               "Jev shadow decision unavailable; the LLM remains in control.",
             );
           } finally {
-            pendingModelRequestCount = Math.max(0, pendingModelRequestCount - 1);
+            pendingModelRequestCount = Math.max(
+              0,
+              pendingModelRequestCount - 1,
+            );
             emitModelStatus();
           }
           observation = await observePage(session.activeTabId);
@@ -1192,7 +1339,25 @@ function createWindowAgent(windowId: number | undefined) {
           agentInstruction,
           modelResponse.requirements,
         );
-        applyRequirementUpdates(session, modelResponse.requirementUpdates);
+        const rejectedUpdates = applyRequirementUpdates(
+          session,
+          modelResponse.requirementUpdates,
+        );
+        if (rejectedUpdates.length) {
+          ledgerNotes.push(
+            `Requirement updates that were not saved: ${rejectedUpdates.join(" ")}`,
+          );
+        }
+        const nowFinished = countFinishedEntries(session.run);
+        stepsSinceLedgerProgress =
+          nowFinished === finishedEntries ? stepsSinceLedgerProgress + 1 : 0;
+        finishedEntries = nowFinished;
+        if (stepsSinceLedgerProgress >= STEPS_BEFORE_LEDGER_REMINDER) {
+          stepsSinceLedgerProgress = 0;
+          ledgerNotes.push(
+            `No requirement or item was marked satisfied in the last ${STEPS_BEFORE_LEDGER_REMINDER} steps. If one is finished, send requirementUpdates for it with evidence IDs. If none is, change your approach.`,
+          );
+        }
 
         appendLog(
           "info",
@@ -1203,7 +1368,8 @@ function createWindowAgent(windowId: number | undefined) {
           modelResponse,
           task: submittedTask,
           observation,
-          screenshotShown: Boolean(screenshotContext) && !session.visionDisabled,
+          screenshotShown:
+            Boolean(screenshotContext) && !session.visionDisabled,
         });
         if (!safety.allowed) {
           if (safety.recoverable) {
@@ -1234,6 +1400,16 @@ function createWindowAgent(windowId: number | undefined) {
           observation,
         );
         previousResult = buildPreviousResultForModel(loopResult);
+        if (
+          plannedActions.some(
+            (action) =>
+              action.type !== "scroll" &&
+              action.type !== "find_in_page" &&
+              needsAutomaticDomSettlement([action]),
+          )
+        ) {
+          beforeLastActions = { tabId: session.activeTabId, observation };
+        }
         appendLog(
           loopResult.ok
             ? "success"
@@ -1259,7 +1435,10 @@ function createWindowAgent(windowId: number | undefined) {
         await settleAfterActions(session, plannedActions, taskId);
 
         // The page data may not show what a click by position did, for example on a canvas.
-        if (plannedActions.some((action) => action.type === "click_at") && !session.pendingScreenshot) {
+        if (
+          plannedActions.some((action) => action.type === "click_at") &&
+          !session.pendingScreenshot
+        ) {
           await captureScreenshotForSession(session).catch(() => undefined);
         }
 
@@ -1267,7 +1446,10 @@ function createWindowAgent(windowId: number | undefined) {
           previousResult = `${previousResult}\n${STUCK_SCREENSHOT_NOTE}`;
         }
         if (loopVerdict === "warn") {
-          appendLog("warning", "The same actions keep leaving the page unchanged.");
+          appendLog(
+            "warning",
+            "The same actions keep leaving the page unchanged.",
+          );
           previousResult = `${previousResult}\n${REPEATED_ACTIONS_NOTE}`;
           if (
             !session.visionDisabled &&
@@ -1304,6 +1486,7 @@ function createWindowAgent(windowId: number | undefined) {
               "info",
               "LLM recovery batch completed and the page changed. Returning control to Jev.",
             );
+            beforeLastActions = undefined;
             const outcome = await runJevActionTask(
               session,
               settings,
@@ -1363,8 +1546,8 @@ function createWindowAgent(windowId: number | undefined) {
       reportTaskError(taskId, message, formatModelErrorDetails(error));
     } finally {
       if (runningSession?.taskId === taskId) {
-          runningSession.parallelWorkers = [];
-          emitWorkers([]);
+        runningSession.parallelWorkers = [];
+        emitWorkers([]);
         await detachTrustedInput(windowId);
         await persistRunReport(runningSession.run);
         runningSession = undefined;
@@ -1383,7 +1566,8 @@ function createWindowAgent(windowId: number | undefined) {
     const { activeTabId, instruction, run, taskId } = session;
     const autonomous = session.settings.autonomous;
     finishRun(session, autonomous ? "partial" : "blocked", message, message);
-    if (!autonomous) pendingChatContinuation = { instruction, question: message };
+    if (!autonomous)
+      pendingChatContinuation = { instruction, question: message };
     interrupted = { taskId, activeTabId, instruction, run };
     appendChatMessage(
       "assistant",
@@ -1395,14 +1579,23 @@ function createWindowAgent(windowId: number | undefined) {
   }
 
   function logJevHandover(reason: string): void {
-    appendLog("info", `Jev returned control to the configured LLM planner: ${reason.split("\n")[0]}`);
+    appendLog(
+      "info",
+      `Jev returned control to the configured LLM planner: ${reason.split("\n")[0]}`,
+    );
   }
 
   // Slow servers leave the old page in place after a click. Without this, Jev would judge that page again.
-  async function waitForStartedNavigation(taskId: string, tabId: number): Promise<boolean> {
+  async function waitForStartedNavigation(
+    taskId: string,
+    tabId: number,
+  ): Promise<boolean> {
     const startedAt = Date.now();
     let loading = false;
-    while (!isStopped(taskId) && Date.now() - startedAt < TAB_SETTLE_TIMEOUT_MS) {
+    while (
+      !isStopped(taskId) &&
+      Date.now() - startedAt < TAB_SETTLE_TIMEOUT_MS
+    ) {
       const tab = await getTabSafely(tabId);
       if (tab?.status !== "loading" && !tab?.pendingUrl) break;
       loading = true;
@@ -1463,11 +1656,16 @@ function createWindowAgent(windowId: number | undefined) {
       return observePage(tabId);
     };
     // Returns the first changed page, the unchanged page after all samples, or nothing once stopped.
-    const waitForChange = async (observation: PageObservation, samples: number, intervalMs: number) => {
+    const waitForChange = async (
+      observation: PageObservation,
+      samples: number,
+      intervalMs: number,
+    ) => {
       let fresh = observation;
       for (
         let sample = 0;
-        sample < samples && semanticPageKey(fresh) === semanticPageKey(observation);
+        sample < samples &&
+        semanticPageKey(fresh) === semanticPageKey(observation);
         sample += 1
       ) {
         await sleep(intervalMs);
@@ -1577,7 +1775,8 @@ function createWindowAgent(windowId: number | undefined) {
         if (++waitingSteps > 5 || ++totalWaits > MAX_JEV_WAITS)
           return defer("The page did not become ready after repeated waits.");
         const fresh = await waitForChange(observation, 10, 100);
-        if (!fresh) return { madeProgress: history.length > initialHistoryLength };
+        if (!fresh)
+          return { madeProgress: history.length > initialHistoryLength };
         if (semanticPageKey(fresh) !== semanticPageKey(observation))
           waitingSteps = 0;
         nextObservation = fresh;
@@ -1591,7 +1790,8 @@ function createWindowAgent(windowId: number | undefined) {
       // Repeating an action on an unchanged page can submit twice, so its effect gets time to show first.
       if (attempts > 1) {
         const fresh = await waitForChange(observation, 8, 100);
-        if (!fresh) return { madeProgress: history.length > initialHistoryLength };
+        if (!fresh)
+          return { madeProgress: history.length > initialHistoryLength };
         if (semanticPageKey(fresh) !== semanticPageKey(observation)) {
           nextObservation = fresh;
           continue;
@@ -1601,7 +1801,12 @@ function createWindowAgent(windowId: number | undefined) {
             `No progress after repeated ${action.type} actions. Inspect the page before retrying.`,
           );
       }
-      const actionKey = JSON.stringify([observation.url, action.type, action.elementId, action.direction]);
+      const actionKey = JSON.stringify([
+        observation.url,
+        action.type,
+        action.elementId,
+        action.direction,
+      ]);
       const actionCount = (actionCounts.get(actionKey) || 0) + 1;
       actionCounts.set(actionKey, actionCount);
       if (actionCount > MAX_JEV_SAME_ACTION)
@@ -1643,7 +1848,10 @@ function createWindowAgent(windowId: number | undefined) {
               false,
             );
           } finally {
-            pendingModelRequestCount = Math.max(0, pendingModelRequestCount - 1);
+            pendingModelRequestCount = Math.max(
+              0,
+              pendingModelRequestCount - 1,
+            );
             emitModelStatus();
           }
         }
@@ -1684,7 +1892,9 @@ function createWindowAgent(windowId: number | undefined) {
       if ((!executed.ok || executed.recoverable) && !leftPage) {
         if (executed.notExecuted && executed.recoverable) {
           if (++staleRetries > 2)
-            return defer(`Jev could not run the action, and nothing was changed: ${executed.message}`);
+            return defer(
+              `Jev could not run the action, and nothing was changed: ${executed.message}`,
+            );
           repetitions.set(repeatKey, attempts - 1);
           nextObservation = executed.observation;
           continue;
@@ -1722,11 +1932,16 @@ function createWindowAgent(windowId: number | undefined) {
         if (isStopped(session.taskId))
           return { madeProgress: history.length > initialHistoryLength };
         if (!opened)
-          return defer(`The click opened ${openedTab.alias}, which Jev cannot read.`);
+          return defer(
+            `The click opened ${openedTab.alias}, which Jev cannot read.`,
+          );
         setActiveTrackedTab(session, openedTab);
         tabId = openedTab.tabId;
         nextObservation = opened;
-        appendLog("info", `Jev continues in ${openedTab.alias}, which the click opened.`);
+        appendLog(
+          "info",
+          `Jev continues in ${openedTab.alias}, which the click opened.`,
+        );
       } else if (await waitForStartedNavigation(session.taskId, tabId)) {
         nextObservation = undefined;
       }
@@ -1800,7 +2015,8 @@ function createWindowAgent(windowId: number | undefined) {
               .sort((first, second) => second[1] - first[1])
               .slice(0, 3)
               .map(
-                ([option, probability]) => `${option}=${probability.toFixed(2)}`,
+                ([option, probability]) =>
+                  `${option}=${probability.toFixed(2)}`,
               )
               .join(", ")}`,
         )
@@ -1855,7 +2071,12 @@ function createWindowAgent(windowId: number | undefined) {
           completedActions.push(
             formatCompletedAction(index, actions[index], entry.message, "done"),
           );
-          recordActionEvidence(session, actions[index], entry.message, undefined);
+          recordActionEvidence(
+            session,
+            actions[index],
+            entry.message,
+            undefined,
+          );
         }
       }
       return {
@@ -1930,7 +2151,11 @@ function createWindowAgent(windowId: number | undefined) {
       );
       if (duplicateInputAction) {
         messages.push(
-          formatActionResult(index, actions.length, duplicateInputAction.message),
+          formatActionResult(
+            index,
+            actions.length,
+            duplicateInputAction.message,
+          ),
         );
         completedActions.push(
           formatCompletedAction(
@@ -2039,8 +2264,12 @@ function createWindowAgent(windowId: number | undefined) {
     }
 
     if (action.type === "done") {
-      const finalReport = action.text || modelResponse.thought_summary || "Done.";
-      const ledgerIssues = getCompletionLedgerIssues(session.run, action.outcome);
+      const finalReport =
+        action.text || modelResponse.thought_summary || "Done.";
+      const ledgerIssues = getCompletionLedgerIssues(
+        session.run,
+        action.outcome,
+      );
       if (ledgerIssues.length) {
         return {
           ok: false,
@@ -2052,7 +2281,11 @@ function createWindowAgent(windowId: number | undefined) {
       }
 
       const observation = await observePage(session.activeTabId);
-      updateTrackedTabFromObservation(session, session.activeTabId, observation);
+      updateTrackedTabFromObservation(
+        session,
+        session.activeTabId,
+        observation,
+      );
       recordObservationEvidence(session, observation);
       const validation = await validateCompletionWithModel(
         session,
@@ -2126,7 +2359,9 @@ function createWindowAgent(windowId: number | undefined) {
         instruction: session.instruction,
         question: message,
       };
-      appendChatMessage("assistant", message, "question", session.taskId, { suggestions: action.suggestions });
+      appendChatMessage("assistant", message, "question", session.taskId, {
+        suggestions: action.suggestions,
+      });
       return {
         ok: true,
         message: "The agent is waiting for a response in Chat.",
@@ -2284,6 +2519,7 @@ function createWindowAgent(windowId: number | undefined) {
     try {
       return await observe();
     } catch (firstError) {
+      if (isPageTimeout(firstError)) throw firstError;
       try {
         await tryInjectContentScript(tabId);
         await sleep(250);
@@ -2309,6 +2545,7 @@ function createWindowAgent(windowId: number | undefined) {
     try {
       return await read();
     } catch (firstError) {
+      if (isPageTimeout(firstError)) throw firstError;
       try {
         await tryInjectContentScript(tabId);
         await sleep(250);
@@ -2559,10 +2796,14 @@ function createWindowAgent(windowId: number | undefined) {
     settlingAfter: SettlingAfter,
     frameId = 0,
   ): Promise<DomSettlementSample | undefined> {
-    const check = await checkWaitConditionSafely(tabId, {
-      condition: "dom_stable",
-      settlingAfter,
-    }, frameId);
+    const check = await checkWaitConditionSafely(
+      tabId,
+      {
+        condition: "dom_stable",
+        settlingAfter,
+      },
+      frameId,
+    );
     if (!check) {
       return undefined;
     }
@@ -2593,7 +2834,8 @@ function createWindowAgent(windowId: number | undefined) {
     let check: ContentWaitCheckResult | undefined;
     try {
       check = await sendWaitCheck(tabId, request, frameId);
-    } catch {
+    } catch (error) {
+      if (isPageTimeout(error)) return undefined;
       try {
         await tryInjectContentScript(tabId, frameId);
         check = await sendWaitCheck(tabId, request, frameId);
@@ -2626,10 +2868,14 @@ function createWindowAgent(windowId: number | undefined) {
     request: ContentWaitCheckRequest,
     frameId = 0,
   ): Promise<ContentWaitCheckResult> {
-    return sendTabMessage<ContentWaitCheckResult>(tabId, {
-      type: "CONTENT_CHECK_WAIT",
-      request,
-    }, frameId);
+    return sendTabMessage<ContentWaitCheckResult>(
+      tabId,
+      {
+        type: "CONTENT_CHECK_WAIT",
+        request,
+      },
+      frameId,
+    );
   }
 
   function createRunningSession(
@@ -2936,7 +3182,8 @@ function createWindowAgent(windowId: number | undefined) {
       title: tab.title,
       url: tab.url,
       active:
-        tab.tabId === session.activeTabId || tab.alias === session.activeTabAlias,
+        tab.tabId === session.activeTabId ||
+        tab.alias === session.activeTabAlias,
     }));
   }
 
@@ -3117,8 +3364,14 @@ function createWindowAgent(windowId: number | undefined) {
   }
 
   // With tasks in several windows, each focus change would interrupt the others.
-  async function focusTaskWindow(tabWindowId: number | undefined): Promise<void> {
-    if (tabWindowId === undefined || getOtherAgents().some((agent) => agent.isBusy())) return;
+  async function focusTaskWindow(
+    tabWindowId: number | undefined,
+  ): Promise<void> {
+    if (
+      tabWindowId === undefined ||
+      getOtherAgents().some((agent) => agent.isBusy())
+    )
+      return;
     await chrome.windows.update(tabWindowId, { focused: true });
   }
 
@@ -3233,21 +3486,33 @@ function createWindowAgent(windowId: number | undefined) {
         ok: false,
         recoverable: true,
         notExecuted: true,
-        message: "One action cannot combine elements from different embedded frames.",
+        message:
+          "One action cannot combine elements from different embedded frames.",
       };
     }
     const trusted = await prepareTrustedInput(tabId, action, frameId);
     try {
-      const result = await sendTabMessage<ContentActionResult>(tabId, {
-        type: "CONTENT_EXECUTE",
-        highlight: runningSession?.settings.highlightActions !== false,
-        askBeforeSending:
-          !runningSession?.settings.autonomous &&
-          runningSession?.settings.askBeforeSending !== false,
-        action: frameId === 0 ? action : toFrameLocalAction(action),
-        trackResponse,
-        trusted,
-      }, frameId);
+      const result = await sendTabMessage<ContentActionResult>(
+        tabId,
+        {
+          type: "CONTENT_EXECUTE",
+          highlight: runningSession?.settings.highlightActions !== false,
+          askBeforeSending:
+            !runningSession?.settings.autonomous &&
+            runningSession?.settings.askBeforeSending !== false,
+          action: frameId === 0 ? action : toFrameLocalAction(action),
+          trackResponse,
+          trusted,
+        },
+        frameId,
+      );
+      if (result.matchedElementId) {
+        const id =
+          frameId === 0
+            ? result.matchedElementId
+            : toFrameElementId(frameId, result.matchedElementId);
+        result.message = `Matched element ID: ${id}. ${result.message}`;
+      }
       if (result.trustedInput) {
         try {
           await sendTrustedInput(tabId, result.trustedInput);
@@ -3289,6 +3554,13 @@ function createWindowAgent(windowId: number | undefined) {
       }
       return result;
     } catch (error) {
+      if (isPageTimeout(error)) {
+        return {
+          ok: false,
+          recoverable: true,
+          message: `${formatAction(action)} may have worked, but there was no answer. ${getErrorMessage(error)} Check the current page before repeating it.`,
+        };
+      }
       if (shouldRecoverFromClosedMessageChannel(action, error)) {
         await waitForTabToSettle(tabId);
         const observation = await observePageSafely(tabId);
@@ -3319,7 +3591,9 @@ function createWindowAgent(windowId: number | undefined) {
       session.trustedInputUnavailable ||
       frameId !== 0 ||
       tabId !== session.activeTabId ||
-      !["click", "click_at", "hover", "fill", "type", "press_key"].includes(action.type)
+      !["click", "click_at", "hover", "fill", "type", "press_key"].includes(
+        action.type,
+      )
     ) {
       return false;
     }
@@ -3412,7 +3686,11 @@ function createWindowAgent(windowId: number | undefined) {
       };
     }
 
-    const extraction = await extractPdfText(source.bytes, session.abortSignal, windowId);
+    const extraction = await extractPdfText(
+      source.bytes,
+      session.abortSignal,
+      windowId,
+    );
     if (!extraction.text.trim()) {
       return {
         ok: false,
@@ -3424,7 +3702,9 @@ function createWindowAgent(windowId: number | undefined) {
     const sourceDetails = [
       source.label,
       extraction.pageCount ? `${extraction.pageCount} pages` : "",
-      extraction.extractedPages ? `${extraction.extractedPages} pages read` : "",
+      extraction.extractedPages
+        ? `${extraction.extractedPages} pages read`
+        : "",
       extraction.engine === "fallback" ? "fallback extractor" : "",
     ]
       .filter(Boolean)
@@ -3506,9 +3786,9 @@ function createWindowAgent(windowId: number | undefined) {
   function applyRequirementUpdates(
     session: RunningSession,
     updates?: AgentRequirementUpdate[],
-  ): void {
+  ): string[] {
     if (!updates?.length || session.run.requirements.length === 0) {
-      return;
+      return [];
     }
     const result = updateRunRequirements(
       session.run.requirements,
@@ -3520,6 +3800,7 @@ function createWindowAgent(windowId: number | undefined) {
       touchRun(session.run);
       queueRunReportSave(session.run);
     }
+    return result.rejected;
   }
 
   function getCompletionLedgerIssues(
@@ -3798,7 +4079,9 @@ function createWindowAgent(windowId: number | undefined) {
     }
 
     try {
-      const response = await fetch(parsed.toString(), { credentials: "include" });
+      const response = await fetch(parsed.toString(), {
+        credentials: "include",
+      });
       if (!response.ok) {
         return {
           ok: false,
@@ -3876,7 +4159,9 @@ function createWindowAgent(windowId: number | undefined) {
     }));
   }
 
-  function formatDownloadForLog(download: chrome.downloads.DownloadItem): string {
+  function formatDownloadForLog(
+    download: chrome.downloads.DownloadItem,
+  ): string {
     const filename = download.filename
       ? download.filename.split(/[\\/]/).pop() || download.filename
       : "download";
@@ -3907,7 +4192,9 @@ function createWindowAgent(windowId: number | undefined) {
     return file.type === "application/pdf" || /\.pdf$/i.test(file.name);
   }
 
-  function isDownloadLikelyPdf(download: chrome.downloads.DownloadItem): boolean {
+  function isDownloadLikelyPdf(
+    download: chrome.downloads.DownloadItem,
+  ): boolean {
     return (
       download.mime === "application/pdf" ||
       isLikelyPdfUrl(download.filename) ||
@@ -4102,6 +4389,7 @@ function createWindowAgent(windowId: number | undefined) {
     const parts = [
       target.label ? `label ${JSON.stringify(target.label.slice(0, 80))}` : "",
       target.questionNumber ? `problem ${target.questionNumber}` : "",
+      target.nearbyText ? `near ${JSON.stringify(target.nearbyText)}` : "",
     ];
     if (
       (action.type === "fill" ||
@@ -4137,7 +4425,10 @@ function createWindowAgent(windowId: number | undefined) {
   }
 
   function queueRunReportSave(report: RunReport): void {
-    if (historyDisabledRunIds.has(report.id) || isRunPersistencePending(report)) {
+    if (
+      historyDisabledRunIds.has(report.id) ||
+      isRunPersistencePending(report)
+    ) {
       return;
     }
     void enqueueRunReportSave(report).catch((error: unknown) => {
@@ -4146,7 +4437,10 @@ function createWindowAgent(windowId: number | undefined) {
   }
 
   async function persistRunReport(report: RunReport): Promise<void> {
-    if (historyDisabledRunIds.has(report.id) || isRunPersistencePending(report)) {
+    if (
+      historyDisabledRunIds.has(report.id) ||
+      isRunPersistencePending(report)
+    ) {
       return;
     }
     await enqueueRunReportSave(report);
@@ -4199,10 +4493,18 @@ function createWindowAgent(windowId: number | undefined) {
   ): void {
     const step = describeStep(action, target);
     if (!step) return;
-    const location = session.settings.highlightActions !== false && target?.fingerprint
-      ? { tabId: session.activeTabId, elementId: target.id, fingerprint: target.fingerprint }
-      : undefined;
-    appendLog("info", step, undefined, { runId: session.taskId, target: location });
+    const location =
+      session.settings.highlightActions !== false && target?.fingerprint
+        ? {
+            tabId: session.activeTabId,
+            elementId: target.id,
+            fingerprint: target.fingerprint,
+          }
+        : undefined;
+    appendLog("info", step, undefined, {
+      runId: session.taskId,
+      target: location,
+    });
   }
 
   function appendLog(
@@ -4405,11 +4707,13 @@ function createWindowAgent(windowId: number | undefined) {
         messages,
         (delta) => {
           if (directChatTaskId !== taskId) return;
-          setChatMessages(getChatMessages().map((m) =>
-            m.id === placeholder.id
-              ? { ...m, content: `${m.content}${delta}` }
-              : m,
-          ));
+          setChatMessages(
+            getChatMessages().map((m) =>
+              m.id === placeholder.id
+                ? { ...m, content: `${m.content}${delta}` }
+                : m,
+            ),
+          );
           notifySidePanel({
             type: "AGENT_CHAT_STREAM_DELTA",
             messageId: placeholder.id,
@@ -4427,12 +4731,18 @@ function createWindowAgent(windowId: number | undefined) {
       }
       const finalText = result.text || "I could not produce an answer.";
       const finishedAt = Date.now();
-      const responseTimeMs = getChatResponseTimeMs(getChatMessages(), taskId, finishedAt);
-      setChatMessages(getChatMessages().map((m) =>
-        m.id === placeholder.id
-          ? { ...m, content: finalText, streaming: false, responseTimeMs }
-          : m,
-      ));
+      const responseTimeMs = getChatResponseTimeMs(
+        getChatMessages(),
+        taskId,
+        finishedAt,
+      );
+      setChatMessages(
+        getChatMessages().map((m) =>
+          m.id === placeholder.id
+            ? { ...m, content: finalText, streaming: false, responseTimeMs }
+            : m,
+        ),
+      );
       notifySidePanel({
         type: "AGENT_CHAT_STREAM_DELTA",
         messageId: placeholder.id,
@@ -4448,9 +4758,11 @@ function createWindowAgent(windowId: number | undefined) {
         recordUsageEvent(error.usage, synthesisSettings);
       }
       // Remove empty streaming placeholder if it errored before tokens arrived
-      setChatMessages(getChatMessages().filter(
-        (m) => !(m.id === placeholder.id && !m.content.trim()),
-      ));
+      setChatMessages(
+        getChatMessages().filter(
+          (m) => !(m.id === placeholder.id && !m.content.trim()),
+        ),
+      );
       if (directChatTaskId === taskId) {
         if (error instanceof ModelRequestCancelledError) {
           await persistActiveChatThreads();
@@ -4558,7 +4870,13 @@ function createWindowAgent(windowId: number | undefined) {
       observeTab: (tabId) => observePage(tabId),
       readTabDocument: (tabId) => readPageDocument(tabId),
       executeTabAction: (tabId, tabAlias, workerAction, workerSignal) =>
-        executeWorkerTabAction(session, tabId, tabAlias, workerAction, workerSignal),
+        executeWorkerTabAction(
+          session,
+          tabId,
+          tabAlias,
+          workerAction,
+          workerSignal,
+        ),
       requestModel: async (messages, workerSignal) => {
         const result = await requestModelStep(
           session.settings,
@@ -4578,7 +4896,13 @@ function createWindowAgent(windowId: number | undefined) {
           createdAt: Date.now(),
         });
       },
-      recordActionEvidence: ({ tabAlias, url, action: workerAction, message, target }) => {
+      recordActionEvidence: ({
+        tabAlias,
+        url,
+        action: workerAction,
+        message,
+        target,
+      }) => {
         const detail = formatEvidenceTarget(workerAction, target);
         session.run.evidence = [
           ...session.run.evidence,
@@ -4647,9 +4971,13 @@ function createWindowAgent(windowId: number | undefined) {
     const results = await Promise.all(
       actions.map(async (action, index): Promise<ContentActionResult> => {
         const isLast = index === actions.length - 1;
-        const opened = await openBackgroundWorkerTab(session, action.url || "", {
-          activate: isLast,
-        });
+        const opened = await openBackgroundWorkerTab(
+          session,
+          action.url || "",
+          {
+            activate: isLast,
+          },
+        );
         if (!opened.ok) {
           return {
             ok: false,
@@ -4678,7 +5006,9 @@ function createWindowAgent(windowId: number | undefined) {
       ok: succeeded > 0,
       recoverable: succeeded === 0,
       message: results
-        .map((entry, index) => formatActionResult(index, results.length, entry.message))
+        .map((entry, index) =>
+          formatActionResult(index, results.length, entry.message),
+        )
         .join(" "),
       results,
       lastObservation,
@@ -4700,7 +5030,10 @@ function createWindowAgent(windowId: number | undefined) {
       return { ok: false, message: `Invalid parallel worker URL: ${url}` };
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return { ok: false, message: "Parallel workers only support http(s) URLs." };
+      return {
+        ok: false,
+        message: "Parallel workers only support http(s) URLs.",
+      };
     }
     if (session.tabs.length >= MAX_TRACKED_TABS) {
       return {
@@ -4716,7 +5049,10 @@ function createWindowAgent(windowId: number | undefined) {
       windowId: session.windowId ?? activeTab?.windowId,
     });
     if (typeof created.id !== "number") {
-      return { ok: false, message: "Chrome did not return a tab id for the worker tab." };
+      return {
+        ok: false,
+        message: "Chrome did not return a tab id for the worker tab.",
+      };
     }
 
     if (session.tabs.length >= MAX_TRACKED_TABS) {
@@ -4740,7 +5076,9 @@ function createWindowAgent(windowId: number | undefined) {
       setActiveTrackedTab(session, trackedTab);
     }
     if (!(await ensureSessionTabGroup(session, [trackedTab.tabId]))) {
-      session.tabs = session.tabs.filter((tab) => tab.tabId !== trackedTab.tabId);
+      session.tabs = session.tabs.filter(
+        (tab) => tab.tabId !== trackedTab.tabId,
+      );
       try {
         await chrome.tabs.remove(trackedTab.tabId);
       } catch {
@@ -4799,7 +5137,12 @@ function createWindowAgent(windowId: number | undefined) {
     tabAlias: string,
     action: AgentAction,
     signal: AbortSignal,
-  ): Promise<{ ok: boolean; message: string; recoverable?: boolean; observation?: PageObservation }> {
+  ): Promise<{
+    ok: boolean;
+    message: string;
+    recoverable?: boolean;
+    observation?: PageObservation;
+  }> {
     assertOwnedTabId(session, tabId);
 
     if (action.type === "go_back") {
@@ -4835,7 +5178,9 @@ function createWindowAgent(windowId: number | undefined) {
     if (action.type === "summarize_page") {
       const observation = await observePage(tabId);
       const document = await readPageDocument(tabId);
-      const pageText = truncateForSummary(document.markdown || observation.text);
+      const pageText = truncateForSummary(
+        document.markdown || observation.text,
+      );
       if (!pageText.trim()) {
         return {
           ok: false,
@@ -4849,7 +5194,8 @@ function createWindowAgent(windowId: number | undefined) {
         title: document.title || observation.title || observation.url,
         sourceLabel: document.url,
         text: pageText,
-        instruction: action.text || "Summarize this web page clearly and concisely.",
+        instruction:
+          action.text || "Summarize this web page clearly and concisely.",
         signal,
       });
       recordFinding(session, {
@@ -4869,7 +5215,11 @@ function createWindowAgent(windowId: number | undefined) {
     if (action.type === "wait_for") {
       const condition = action.waitCondition;
       if (!condition) {
-        return { ok: false, recoverable: true, message: "wait_for requires waitCondition." };
+        return {
+          ok: false,
+          recoverable: true,
+          message: "wait_for requires waitCondition.",
+        };
       }
       const timeoutMs = Math.min(
         Math.max(action.timeoutMs || DEFAULT_WAIT_TIMEOUT_MS, 250),
@@ -4925,10 +5275,14 @@ function createWindowAgent(windowId: number | undefined) {
     return executeAction(tabId, action);
   }
 
-  function formatParallelBatchOutcome(
-    outcomes: ParallelWorkerOutcome[],
-  ): { ok: boolean; message: string; recoverable?: boolean } {
-    const completed = outcomes.filter((item) => item.status === "completed").length;
+  function formatParallelBatchOutcome(outcomes: ParallelWorkerOutcome[]): {
+    ok: boolean;
+    message: string;
+    recoverable?: boolean;
+  } {
+    const completed = outcomes.filter(
+      (item) => item.status === "completed",
+    ).length;
     const lines = outcomes.map(
       (item, index) =>
         `${index + 1}. [${item.tabAlias || "no-tab"}] ${item.label} (${item.status}): ${item.summary.slice(0, 320)}`,
@@ -5022,7 +5376,8 @@ function createWindowAgent(windowId: number | undefined) {
     const hasInputRate = typeof settings.inputTokenCostPerMillion === "number";
     const hasCachedRate =
       typeof settings.cachedInputTokenCostPerMillion === "number";
-    const hasOutputRate = typeof settings.outputTokenCostPerMillion === "number";
+    const hasOutputRate =
+      typeof settings.outputTokenCostPerMillion === "number";
     if (!hasInputRate && !hasCachedRate && !hasOutputRate) {
       return undefined;
     }
@@ -5189,6 +5544,9 @@ function formatAction(action: AgentAction): string {
   if (action.type === "scroll") {
     return `scroll ${action.direction || "down"}`;
   }
+  if (action.type === "find_in_page") {
+    return `find "${action.text || ""}" in page`;
+  }
   return action.type;
 }
 
@@ -5322,6 +5680,12 @@ function getInterActionDelay(action: AgentAction): number {
   return 180;
 }
 
+function countFinishedEntries(run: RunReport): number {
+  return run.requirements
+    .flatMap((requirement) => [requirement, ...(requirement.items || [])])
+    .filter((entry) => entry.status !== "pending").length;
+}
+
 function shouldHaltBatchAfterAction(action: AgentAction): boolean {
   return (
     isNavigationLikeAction(action) ||
@@ -5331,6 +5695,7 @@ function shouldHaltBatchAfterAction(action: AgentAction): boolean {
     (action.type === "press_key" && action.key === "Enter") ||
     action.type === "wait_for" ||
     action.type === "read_page" ||
+    action.type === "find_in_page" ||
     action.type === "inspect_screenshot"
   );
 }

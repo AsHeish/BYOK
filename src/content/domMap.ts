@@ -12,6 +12,8 @@ const MIN_DESCRIBED_ELEMENTS = 200;
 // Deliberately below the length of a real element line in the prompt.
 const MIN_PROMPT_CHARS_PER_ELEMENT = 30;
 const MAX_ELEMENT_CONTEXT_CHARS = 900;
+const MAX_ROW_CHARS = 300;
+const MAX_NEARBY_TEXT_CHARS = 160;
 const MAX_DOM_ROOTS = 30;
 const MAX_FRAME_DEPTH = 2;
 const MAX_SHADOW_DEPTH = 4;
@@ -93,6 +95,22 @@ const interactiveSelector = [
   dragDropSelector,
 ].join(",");
 
+const clickableSelector = [
+  "a[href]",
+  "button",
+  "summary",
+  "label",
+  "[role='button']",
+  "[role='link']",
+  "[role='tab']",
+  "[role='menuitem']",
+  "[role='option']",
+  "[role='checkbox']",
+  "[role='radio']",
+  "[role='switch']",
+  "[onclick]",
+].join(",");
+
 const weakIds = new WeakMap<Element, string>();
 const frameIds = new WeakMap<Element, string>();
 const elementContexts = new WeakMap<
@@ -103,6 +121,7 @@ const currentElements = new Map<string, HTMLElement>();
 const currentElementInfo = new Map<string, DomElementInfo>();
 const historicalElementInfo = new Map<string, DomElementInfo>();
 const documentId = crypto.randomUUID();
+let foundTarget: HTMLElement | undefined;
 let nextElementId = 1;
 let nextFrameId = 1;
 let lastScrollDirection: "up" | "down" | "left" | "right" = "down";
@@ -152,9 +171,11 @@ export function observePage(observationTokenLimit?: number): PageObservation {
     currentElements.set(getOrCreateElementId(element), element);
   }
   const questionRoots: QuestionRoots = new Map();
-  const elements = selectDescribedElements(interactiveElements).map((element) =>
+  const describedElements = selectDescribedElements(interactiveElements);
+  const elements = describedElements.map((element) =>
     toElementInfo(element, questionRoots),
   );
+  addNearbyText(describedElements, elements);
   const privateValues = queryAllInContexts(
     contexts,
     "input,textarea,[contenteditable='true']",
@@ -670,7 +691,20 @@ function getCandidateInteractiveElements(
     }
   }
 
+  if (foundTarget?.isConnected) candidates.add(foundTarget);
+
   return Array.from(candidates);
+}
+
+// Page scripts can make plain text clickable. The pointer cursor is then the only sign of it,
+// so the element is kept for later observations, which would otherwise leave it out.
+export function findClickTarget(element: Element): string | undefined {
+  const view = element.ownerDocument.defaultView || window;
+  const target =
+    element.closest(clickableSelector) ||
+    (view.getComputedStyle(element).cursor === "pointer" ? element : undefined);
+  foundTarget = target && isVisibleElement(target) ? target : undefined;
+  return foundTarget && getOrCreateElementId(foundTarget);
 }
 
 export function getMappedElement(elementId: string): HTMLElement | undefined {
@@ -881,6 +915,62 @@ function toElementInfo(
   return info;
 }
 
+// Tells apart buttons and links with the same name, such as one "Assign" in each row.
+function addNearbyText(elements: HTMLElement[], infos: DomElementInfo[]): void {
+  const groups = new Map<string, number[]>();
+  infos.forEach((info, index) => {
+    const name = (info.label || info.text || "").toLowerCase();
+    if (!name || info.context || !/^(button|link)$/.test(info.role || "")) {
+      return;
+    }
+    const key = `${info.role}:${name}`;
+    groups.set(key, [...(groups.get(key) || []), index]);
+  });
+
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const members = new Set<Element>(group.map((index) => elements[index]));
+    const memberCounts = new Map<Element, number>();
+    for (const member of members) {
+      const ancestors = getAncestors(member);
+      if (ancestors.some((ancestor) => members.has(ancestor))) continue;
+      for (const ancestor of ancestors) {
+        memberCounts.set(ancestor, (memberCounts.get(ancestor) || 0) + 1);
+      }
+    }
+    for (const index of group) {
+      infos[index].nearbyText = getRowText(elements[index], memberCounts);
+    }
+  }
+}
+
+function getAncestors(element: Element): Element[] {
+  const ancestors: Element[] = [];
+  for (let node = element.parentElement; node; node = node.parentElement) {
+    ancestors.push(node);
+  }
+  return ancestors;
+}
+
+// Uses the largest short ancestor that holds no other control of the same name.
+function getRowText(
+  element: HTMLElement,
+  memberCounts: Map<Element, number>,
+): string | undefined {
+  const ownText = normalizeText(element.innerText || element.textContent || "");
+  let rowText = "";
+  for (const ancestor of getAncestors(element)) {
+    if ((memberCounts.get(ancestor) || 0) > 1 || !isHtmlElement(ancestor)) {
+      break;
+    }
+    const text = normalizeText(ancestor.innerText || ancestor.textContent || "");
+    if (text === ownText) continue;
+    if (rowText && text.length > MAX_ROW_CHARS) break;
+    rowText = text;
+  }
+  return rowText.slice(0, MAX_NEARBY_TEXT_CHARS) || undefined;
+}
+
 function rememberElementInfo(info: DomElementInfo): void {
   currentElementInfo.set(info.id, info);
   historicalElementInfo.set(info.id, info);
@@ -934,6 +1024,7 @@ function scoreElementMatch(
   score += scoreTextField(snapshot.label, candidate.label, 8, 4);
   score += scoreTextField(snapshot.text, candidate.text, 7, 3);
   score += scoreTextField(snapshot.context, candidate.context, 10, 5);
+  score += scoreTextField(snapshot.nearbyText, candidate.nearbyText, 10, 5);
 
   if (snapshot.checkedState && candidate.checkedState) {
     score += 1;
@@ -1113,7 +1204,9 @@ function selectDescribedElements(sorted: HTMLElement[]): HTMLElement[] {
     (element) =>
       element.matches(
         "input[type='radio'],input[type='checkbox'],input[type='file'],[role='radio'],[role='checkbox']",
-      ) || isElementFocused(element),
+      ) ||
+      isElementFocused(element) ||
+      element === foundTarget,
   );
   const selected = new Set<HTMLElement>();
   for (const element of [...priority, ...sorted]) {

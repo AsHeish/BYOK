@@ -97,6 +97,7 @@ export type AgentActionType =
   | "press_key"
   | "hover"
   | "click_at"
+  | "find_in_page"
   | "summarize_page"
   | "read_page"
   | "inspect_screenshot"
@@ -166,7 +167,10 @@ export type TrustedInput =
   | { kind: "text"; text: string };
 
 // What an action in a cross-origin frame is checked against.
-export type FrameGuardState = Pick<AgentActionGuard, "documentId" | "formState" | "url">;
+export type FrameGuardState = Pick<
+  AgentActionGuard,
+  "documentId" | "formState" | "url"
+>;
 
 export interface AgentAction {
   suggestions?: string[];
@@ -180,6 +184,7 @@ export interface AgentAction {
   downloadId?: number;
   maxItems?: number;
   text?: string;
+  matchNumber?: number;
   key?: AgentKey;
   // For fill and type: overwrite the current value instead of preserving it.
   replace?: boolean;
@@ -362,6 +367,8 @@ export interface DomElementInfo {
   placeholder?: string;
   accept?: string;
   context?: string;
+  // Text of the row or card around a control whose name is repeated on the page.
+  nearbyText?: string;
   questionNumber?: string;
   value?: string;
   checkedState?: "checked" | "unchecked" | "mixed";
@@ -458,6 +465,8 @@ export interface StagedUploadFile {
 }
 
 export interface ContentActionResult {
+  // The link, button or other clickable element that holds the text found by find_in_page.
+  matchedElementId?: string;
   trustedInput?: TrustedInput;
   ok: boolean;
   message: string;
@@ -620,7 +629,14 @@ export type BackgroundToSidePanelMessage =
 export type BackgroundToContentMessage =
   | { type: "CONTENT_HIGHLIGHT"; elementId: string; fingerprint: string }
   | { type: "CONTENT_OBSERVE"; observationTokenLimit?: number }
-  | { type: "CONTENT_EXECUTE"; trusted?: boolean; highlight?: boolean; askBeforeSending?: boolean; action: AgentAction; trackResponse?: boolean }
+  | {
+      type: "CONTENT_EXECUTE";
+      trusted?: boolean;
+      highlight?: boolean;
+      askBeforeSending?: boolean;
+      action: AgentAction;
+      trackResponse?: boolean;
+    }
   | { type: "CONTENT_READ_PAGE" }
   | { type: "CONTENT_GET_SELECTION" }
   | { type: "CONTENT_CHECK_WAIT"; request: ContentWaitCheckRequest };

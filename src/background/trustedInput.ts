@@ -1,6 +1,6 @@
 import { KEY_CODES } from "../shared/keys";
 import type { TrustedInput } from "../shared/types";
-import { sleep } from "./chromeAsync";
+import { sleep, withPageTimeout } from "./chromeAsync";
 
 // The browser shows a bar while the debugger is attached, which moves the page.
 const ATTACH_LAYOUT_DELAY_MS = 300;
@@ -32,7 +32,7 @@ export async function detachTrustedInput(windowId: number | undefined): Promise<
 
 export async function sendTrustedInput(tabId: number, input: TrustedInput): Promise<void> {
   const send = (method: string, params: Record<string, unknown>) =>
-    chrome.debugger.sendCommand({ tabId }, method, params);
+    withPageTimeout(tabId, chrome.debugger.sendCommand({ tabId }, method, params));
 
   if (input.kind === "text") {
     await send("Input.insertText", { text: input.text });

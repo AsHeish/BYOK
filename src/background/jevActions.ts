@@ -58,7 +58,7 @@ export function buildJevActionSpace(observation: PageObservation, goal: string, 
   for (const element of observation.elements.slice(0, 80)) {
     if (!element.fingerprint || !isSafeControl(element) || ["file", "hidden"].includes(element.type || "")) continue;
     const label = [element.role || element.tag, element.label || element.text || element.placeholder || element.name || element.id,
-      element.context?.slice(0, 300), element.href].filter(Boolean).join(" | ").slice(0, 700);
+      element.context?.slice(0, 300), element.nearbyText, element.href].filter(Boolean).join(" | ").slice(0, 700);
     const editable = ["textbox", "searchbox", "spinbutton"].includes(element.role || "")
       || element.tag === "textarea" || (element.tag === "input" && !["button", "submit", "reset", "checkbox", "radio", "file", "hidden"].includes(element.type || "text"));
     if (element.tag === "select") {
@@ -194,6 +194,6 @@ export async function requestJevAction(args: {
 
 function modelElement(element: DomElementInfo) {
   return { id: element.id, role: element.role || element.tag, label: (element.label || element.text || "").slice(0, 180),
-    context: element.context?.slice(0, 300), value: element.value?.slice(0, 500), checked: element.checkedState, expanded: element.isExpanded,
+    context: element.context?.slice(0, 300), nearby: element.nearbyText, value: element.value?.slice(0, 500), checked: element.checkedState, expanded: element.isExpanded,
     selected: element.isSelected, focused: element.isFocused, readOnly: element.isReadOnly, frame: element.frameContext };
 }

@@ -32,6 +32,8 @@ vi.mock("./chromeAsync", () => ({
   sendTabMessage: mocks.sendTabMessage,
   sleep: vi.fn().mockResolvedValue(undefined),
   tryInjectContentScript: vi.fn(),
+  holdPageTimeouts: vi.fn(),
+  withPageTimeout: (_tabId: number, work: Promise<unknown>) => work,
 }));
 
 let tab: {
@@ -388,6 +390,84 @@ describe("configured browser budgets", () => {
       observationTokenLimit: 16000,
     });
     expect(plannerCalls).toBe(2);
+  });
+});
+
+describe("finding text", () => {
+  it.each([
+    [undefined, "el-7"],
+    ["f12-el-1", "f12-el-7"],
+  ])("gives the planner the matched element ID (search in %s)", async (elementId, expected) => {
+    let calls = 0;
+    const page = observation();
+    const framed = {
+      ...page,
+      frameGuards: { 12: { documentId: "frame-doc", url: "https://frame.test/" } },
+      elements: [...page.elements, { ...page.elements[0], id: "f12-el-1" }],
+    };
+    mocks.transport.mockImplementation(async () => llmActionResponse(
+      ++calls === 1 ? { type: "find_in_page", text: "skillup", elementId } : { type: "ask_user", text: "Found it" },
+    ));
+    mocks.sendTabMessage.mockImplementation(async (_tabId: number, message: { type: string }) =>
+      message.type === "CONTENT_EXECUTE"
+        ? { ok: true, message: "Scrolled to match 1 of 1.", matchedElementId: "el-7" }
+        : message.type === "CONTENT_CHECK_WAIT"
+          ? { matched: true, signature: "stable", readyState: "complete", url: tab.url }
+          : framed);
+    await start("off");
+    await waitForAnswer("Found it");
+    expect(JSON.stringify(mocks.transport.mock.calls[1])).toContain(`Matched element ID: ${expected}.`);
+  });
+});
+
+describe("feedback for the planner", () => {
+  const plan = (index: number) => JSON.stringify(mocks.transport.mock.calls[index]);
+
+  it("tells what a click changed and which ledger updates were not saved", async () => {
+    let calls = 0;
+    let expanded = true;
+    const page = () => {
+      const base = observation();
+      return { ...base, elements: [{ ...base.elements[0], href: undefined, isExpanded: expanded }] };
+    };
+    mocks.transport.mockImplementation(async () => {
+      calls += 1;
+      if (calls > 1) return llmActionResponse({ type: "ask_user", text: "All set" });
+      const response = llmActionResponse({ type: "click", elementId: "el-1" });
+      const body = JSON.parse(response.responseText);
+      const content = JSON.parse(body.choices[0].message.content);
+      content.requirementUpdates = [{ requirementId: "req-unknown", status: "satisfied" }];
+      body.choices[0].message.content = JSON.stringify(content);
+      return { ...response, responseText: JSON.stringify(body) };
+    });
+    mocks.sendTabMessage.mockImplementation(async (_tabId: number, message: { type: string }) => {
+      if (message.type === "CONTENT_CHECK_WAIT")
+        return { matched: true, signature: "stable", readyState: "complete", url: tab.url };
+      if (message.type !== "CONTENT_EXECUTE") return page();
+      expanded = false;
+      return { ok: true, message: "Clicked.", observation: page() };
+    });
+    await start("off");
+    await waitForAnswer("All set");
+    expect(plan(0)).toContain("expanded=true");
+    expect(plan(1)).toContain("is now collapsed");
+    expect(plan(1)).toContain("req-unknown is not a requirement ID.");
+  });
+
+  it("continues after a page that does not answer a click", async () => {
+    let calls = 0;
+    mocks.transport.mockImplementation(async () => llmActionResponse(
+      ++calls === 1 ? { type: "click", elementId: "el-1" } : { type: "ask_user", text: "Back again" },
+    ));
+    mocks.sendTabMessage.mockImplementation(async (_tabId: number, message: { type: string }) => {
+      if (message.type === "CONTENT_EXECUTE") throw new Error("The page stopped responding for 30 seconds.");
+      return message.type === "CONTENT_CHECK_WAIT"
+        ? { matched: true, signature: "stable", readyState: "complete", url: tab.url }
+        : observation();
+    });
+    await start("off");
+    await waitForAnswer("Back again");
+    expect(plan(1)).toContain("may have worked, but there was no answer");
   });
 });
 

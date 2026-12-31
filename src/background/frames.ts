@@ -1,6 +1,7 @@
 import { toFrameElementId } from "../shared/frames";
+import { isPageTimeout } from "./wait";
 import type { FrameGuardState, FullPageDocument, PageFrameInfo, PageObservation } from "../shared/types";
-import { sendTabMessage, tryInjectContentScript } from "./chromeAsync";
+import { sendTabMessage, tryInjectContentScript, withPageTimeout } from "./chromeAsync";
 
 const MAX_EMBEDDED_FRAMES = 5;
 const MIN_FRAME_WIDTH = 80;
@@ -8,6 +9,8 @@ const MIN_FRAME_HEIGHT = 30;
 // Keeps a frame's controls in the prompt when the page around it has many of its own.
 const TOP_ELEMENTS_BEFORE_FRAMES = 40;
 const MAX_ELEMENTS_PER_FRAME = 60;
+// The page around a frame is still usable, so a stuck frame must not hold it up for long.
+const FRAME_TIMEOUT_MS = 5_000;
 
 export interface EmbeddedFrame {
   frameId: number;
@@ -18,7 +21,7 @@ export interface EmbeddedFrame {
 // from another site. Same-origin frames below them are covered by their own script.
 export async function listEmbeddedFrames(tabId: number): Promise<EmbeddedFrame[]> {
   try {
-    const results = await chrome.scripting.executeScript({
+    const results = await withPageTimeout(tabId, chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       func: () => ({
         separate: window !== window.top && window.frameElement === null,
@@ -26,7 +29,7 @@ export async function listEmbeddedFrames(tabId: number): Promise<EmbeddedFrame[]
         width: innerWidth,
         height: innerHeight,
       }),
-    });
+    }), FRAME_TIMEOUT_MS);
     return results
       .flatMap(({ frameId, result }) =>
         frameId !== 0 && result?.separate && result.width >= MIN_FRAME_WIDTH && result.height >= MIN_FRAME_HEIGHT
@@ -122,11 +125,12 @@ async function readFrame<T>(
   message: Parameters<typeof sendTabMessage>[1],
 ): Promise<T | undefined> {
   try {
-    return await sendTabMessage<T>(tabId, message, frameId);
-  } catch {
+    return await sendTabMessage<T>(tabId, message, frameId, FRAME_TIMEOUT_MS);
+  } catch (error) {
+    if (isPageTimeout(error)) return undefined;
     try {
       await tryInjectContentScript(tabId, frameId);
-      return await sendTabMessage<T>(tabId, message, frameId);
+      return await sendTabMessage<T>(tabId, message, frameId, FRAME_TIMEOUT_MS);
     } catch {
       // A frame can disappear or refuse scripts. The rest of the page is still usable.
       return undefined;

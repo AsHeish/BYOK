@@ -1,9 +1,27 @@
-import { extractPageData, getDocumentId, getElementFingerprint, getFormStateFingerprint, getHitElement, getMappedElement, getScrollContainer, observePage } from "./domMap";
+import {
+  extractPageData,
+  findClickTarget,
+  getDocumentId,
+  getElementFingerprint,
+  getFormStateFingerprint,
+  getHitElement,
+  getMappedElement,
+  getScrollContainer,
+  observePage,
+} from "./domMap";
+import { findInPage } from "./findInPage";
 import { trackPageResponse } from "./settlement";
-import { AGENT_KEY_LIST, KEY_CODES, normalizeAgentKey, type AgentKey } from "../shared/keys";
+import {
+  AGENT_KEY_LIST,
+  KEY_CODES,
+  normalizeAgentKey,
+  type AgentKey,
+} from "../shared/keys";
 import type { AgentAction, ContentActionResult } from "../shared/types";
 
-type ElementLookup = { ok: true; value: HTMLElement } | { ok: false; message: string; recoverable?: boolean };
+type ElementLookup =
+  | { ok: true; value: HTMLElement }
+  | { ok: false; message: string; recoverable?: boolean };
 type TextEditableElement = HTMLInputElement | HTMLTextAreaElement | HTMLElement;
 interface StagedUploadFile {
   id: string;
@@ -30,7 +48,7 @@ const consumedGuards = new Set<string>();
 const textEditableSelector = [
   "input:not([type='hidden']):not([type='button']):not([type='submit']):not([type='reset']):not([type='checkbox']):not([type='radio']):not([type='file'])",
   "textarea",
-  "[contenteditable='true']"
+  "[contenteditable='true']",
 ].join(",");
 
 const fileInputSelector = "input[type='file']";
@@ -52,7 +70,7 @@ const keyboardFocusableSelector = [
   ".MuiFilledInput-root",
   ".MuiFormControl-root",
   ".MuiAutocomplete-root",
-  ".MuiSelect-root"
+  ".MuiSelect-root",
 ].join(",");
 
 const editableContextSelector = [
@@ -69,13 +87,23 @@ const editableContextSelector = [
   ".MuiInputBase-root",
   ".MuiOutlinedInput-root",
   ".MuiFilledInput-root",
-  ".MuiAutocomplete-root"
+  ".MuiAutocomplete-root",
 ].join(",");
 
-export async function executeAction(action: AgentAction, trackResponse = false, trusted = false): Promise<ContentActionResult> {
+export async function executeAction(
+  action: AgentAction,
+  trackResponse = false,
+  trusted = false,
+): Promise<ContentActionResult> {
   if (action.guard) {
     const refusal = validateActionGuard(action);
-    if (refusal) return { ok: false, recoverable: true, notExecuted: true, message: refusal };
+    if (refusal)
+      return {
+        ok: false,
+        recoverable: true,
+        notExecuted: true,
+        message: refusal,
+      };
     consumedGuards.add(action.guard.id);
   }
   if (!["navigate", "extract", "ask_user", "done"].includes(action.type)) {
@@ -83,38 +111,73 @@ export async function executeAction(action: AgentAction, trackResponse = false, 
   }
   switch (action.type) {
     case "click":
-      return withFreshObservation(clickElement(action.elementId, action.checked, trusted), action);
+      return withFreshObservation(
+        clickElement(action.elementId, action.checked, trusted),
+        action,
+      );
 
     case "multi_click":
-      return withFreshObservation(clickMultipleElements(action.elementIds, action.checked), action);
+      return withFreshObservation(
+        clickMultipleElements(action.elementIds, action.checked),
+        action,
+      );
 
     case "drag":
-      return withFreshObservation(dragElementToTarget(action.elementId, action.targetElementId), action);
+      return withFreshObservation(
+        dragElementToTarget(action.elementId, action.targetElementId),
+        action,
+      );
 
     case "multi_drag":
-      return withFreshObservation(dragMultipleElementsToTargets(action.dragPairs), action);
+      return withFreshObservation(
+        dragMultipleElementsToTargets(action.dragPairs),
+        action,
+      );
 
     case "upload_file":
-      return withFreshObservation(uploadStagedFile(action.elementId, action.fileId));
+      return withFreshObservation(
+        uploadStagedFile(action.elementId, action.fileId),
+      );
 
     case "fill":
     case "type":
-      return withFreshObservation(typeIntoElement(action.elementId, action.text || "", action, trusted), action);
+      return withFreshObservation(
+        typeIntoElement(action.elementId, action.text || "", action, trusted),
+        action,
+      );
 
     case "select":
-      return withFreshObservation(selectOption(action.elementId, action.text || ""), action);
+      return withFreshObservation(
+        selectOption(action.elementId, action.text || ""),
+        action,
+      );
 
     case "press_key":
-      return withFreshObservation(pressKey(action.key || action.text || "", action.elementId, trusted), action);
+      return withFreshObservation(
+        pressKey(action.key || action.text || "", action.elementId, trusted),
+        action,
+      );
 
     case "hover":
-      return withFreshObservation(hoverElement(action.elementId, trusted), action);
+      return withFreshObservation(
+        hoverElement(action.elementId, trusted),
+        action,
+      );
 
     case "click_at":
       return withFreshObservation(clickAtPoint(action, trusted), action);
 
     case "scroll":
-      return withFreshObservation(scrollPage(action.direction || "down"), action);
+      return withFreshObservation(
+        scrollPage(action.direction || "down"),
+        action,
+      );
+
+    case "find_in_page":
+      return withFreshObservation(
+        scrollToText(action.text || "", action.matchNumber),
+        action,
+      );
 
     case "navigate":
       return navigateTo(action.url);
@@ -124,7 +187,7 @@ export async function executeAction(action: AgentAction, trackResponse = false, 
         ok: true,
         message: "Extracted structured page data.",
         data: extractPageData(),
-        observation: observePage()
+        observation: observePage(),
       };
 
     case "ask_user":
@@ -132,75 +195,142 @@ export async function executeAction(action: AgentAction, trackResponse = false, 
       return {
         ok: true,
         message: action.text || action.type,
-        observation: observePage()
+        observation: observePage(),
       };
 
     default:
       return {
         ok: false,
-        message: `Unsupported action: ${(action as AgentAction).type}`
+        message: `Unsupported action: ${(action as AgentAction).type}`,
       };
   }
 }
 
-function validateActionGuard(action: AgentAction, afterFocus = false): string | undefined {
+function validateActionGuard(
+  action: AgentAction,
+  afterFocus = false,
+): string | undefined {
   const guard = action.guard!;
-  if (!afterFocus && consumedGuards.has(guard.id)) return "This action was already attempted. Observe before choosing another action.";
-  if (guard.documentId !== getDocumentId() || guard.url !== location.href) return "The document changed. Observe before acting.";
-  if (guard.formState && guard.formState !== getFormStateFingerprint()) return "Form values changed. Observe before acting.";
-  const targetIds = [action.elementId, ...(action.elementIds || []), action.targetElementId,
-    ...(action.dragPairs || []).flatMap((pair) => [pair.elementId, pair.targetElementId])].filter((id): id is string => Boolean(id));
+  if (!afterFocus && consumedGuards.has(guard.id))
+    return "This action was already attempted. Observe before choosing another action.";
+  if (guard.documentId !== getDocumentId() || guard.url !== location.href)
+    return "The document changed. Observe before acting.";
+  if (guard.formState && guard.formState !== getFormStateFingerprint())
+    return "Form values changed. Observe before acting.";
+  const targetIds = [
+    action.elementId,
+    ...(action.elementIds || []),
+    action.targetElementId,
+    ...(action.dragPairs || []).flatMap((pair) => [
+      pair.elementId,
+      pair.targetElementId,
+    ]),
+  ].filter((id): id is string => Boolean(id));
   for (const id of targetIds) {
     const target = getMappedElement(id);
-    if (!target?.isConnected || !guard.targets[id] || getElementFingerprint(target) !== guard.targets[id]) {
+    if (
+      !target?.isConnected ||
+      !guard.targets[id] ||
+      getElementFingerprint(target) !== guard.targets[id]
+    ) {
       return "The selected target or its context changed. Observe before acting.";
     }
-    const choiceClick = (action.type === "click" || action.type === "multi_click")
-      && isInputElement(target) && (target.type === "radio" || target.type === "checkbox");
+    const choiceClick =
+      (action.type === "click" || action.type === "multi_click") &&
+      isInputElement(target) &&
+      (target.type === "radio" || target.type === "checkbox");
     const surface = choiceClick ? getChoiceClickSurface(target) : target;
-    if (isDisabled(target) || !isVisibleElement(surface)
-      || target.closest('[inert],[aria-hidden="true"],[aria-disabled="true"]')) {
+    if (
+      isDisabled(target) ||
+      !isVisibleElement(surface) ||
+      target.closest('[inert],[aria-hidden="true"],[aria-disabled="true"]')
+    ) {
       return "The selected target is not available for automatic interaction.";
     }
-    if ((action.type === "fill" || action.type === "type") && (target.hasAttribute("readonly") || target.getAttribute("aria-readonly") === "true")) {
+    if (
+      (action.type === "fill" || action.type === "type") &&
+      (target.hasAttribute("readonly") ||
+        target.getAttribute("aria-readonly") === "true")
+    ) {
       return "The selected field is read-only.";
     }
     const view = target.ownerDocument.defaultView;
     if (!view) return "The target document is no longer available.";
     let rect = surface.getBoundingClientRect();
-    if (rect.left + rect.width / 2 < 0 || rect.top + rect.height / 2 < 0
-      || rect.left + rect.width / 2 >= view.innerWidth || rect.top + rect.height / 2 >= view.innerHeight) {
-      surface.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+    if (
+      rect.left + rect.width / 2 < 0 ||
+      rect.top + rect.height / 2 < 0 ||
+      rect.left + rect.width / 2 >= view.innerWidth ||
+      rect.top + rect.height / 2 >= view.innerHeight
+    ) {
+      surface.scrollIntoView({
+        block: "center",
+        inline: "nearest",
+        behavior: "instant",
+      });
       rect = surface.getBoundingClientRect();
-      if (!target.isConnected || getElementFingerprint(target) !== guard.targets[id]) return "The selected target changed while scrolling into view.";
+      if (
+        !target.isConnected ||
+        getElementFingerprint(target) !== guard.targets[id]
+      )
+        return "The selected target changed while scrolling into view.";
     }
     const clientX = rect.left + rect.width / 2;
     const clientY = rect.top + rect.height / 2;
-    if (clientX < 0 || clientY < 0 || clientX >= view.innerWidth || clientY >= view.innerHeight) {
+    if (
+      clientX < 0 ||
+      clientY < 0 ||
+      clientX >= view.innerWidth ||
+      clientY >= view.innerHeight
+    ) {
       return "The selected target is outside the viewport.";
     }
     if (view !== window) {
       const frame = view.frameElement;
       if (!frame?.isConnected) return "The target frame changed.";
       const frameRect = frame.getBoundingClientRect();
-      if (frame.ownerDocument.elementFromPoint(frameRect.left + frameRect.width / 2, frameRect.top + frameRect.height / 2) !== frame) {
+      if (
+        frame.ownerDocument.elementFromPoint(
+          frameRect.left + frameRect.width / 2,
+          frameRect.top + frameRect.height / 2,
+        ) !== frame
+      ) {
         return "The target frame is covered by another element.";
       }
     }
     let hit = getHitElement(target.ownerDocument, clientX, clientY);
     if (isTargetHit(target, hit, choiceClick)) continue;
     // Inner scroll containers and sticky bars can hide a target whose center is inside the window.
-    surface.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
-    if (!target.isConnected || getElementFingerprint(target) !== guard.targets[id]) return "The selected target changed while scrolling into view.";
+    surface.scrollIntoView({
+      block: "center",
+      inline: "nearest",
+      behavior: "instant",
+    });
+    if (
+      !target.isConnected ||
+      getElementFingerprint(target) !== guard.targets[id]
+    )
+      return "The selected target changed while scrolling into view.";
     const retryRect = surface.getBoundingClientRect();
     const retryX = retryRect.left + retryRect.width / 2;
     const retryY = retryRect.top + retryRect.height / 2;
-    const retryInView = retryX >= 0 && retryY >= 0 && retryX < view.innerWidth && retryY < view.innerHeight;
-    hit = retryInView ? getHitElement(target.ownerDocument, retryX, retryY) : null;
+    const retryInView =
+      retryX >= 0 &&
+      retryY >= 0 &&
+      retryX < view.innerWidth &&
+      retryY < view.innerHeight;
+    hit = retryInView
+      ? getHitElement(target.ownerDocument, retryX, retryY)
+      : null;
     if (!isTargetHit(target, hit, choiceClick)) {
       console.warn("[BYOK Agent] Guarded target is covered.", {
-        action: action.type, elementId: id, target, hit, point: { x: retryX, y: retryY },
-        targetRect: retryRect, viewport: { width: view.innerWidth, height: view.innerHeight },
+        action: action.type,
+        elementId: id,
+        target,
+        hit,
+        point: { x: retryX, y: retryY },
+        targetRect: retryRect,
+        viewport: { width: view.innerWidth, height: view.innerHeight },
       });
       return `The selected target is covered by ${describeHitElement(hit)} at (${Math.round(retryX)}, ${Math.round(retryY)}), even after scrolling it into view.`;
     }
@@ -208,21 +338,40 @@ function validateActionGuard(action: AgentAction, afterFocus = false): string | 
   return undefined;
 }
 
-function isTargetHit(target: HTMLElement, hit: Element | null, choiceClick: boolean): boolean {
+function isTargetHit(
+  target: HTMLElement,
+  hit: Element | null,
+  choiceClick: boolean,
+): boolean {
   if (!hit) return false;
   if (target.contains(hit)) return true;
   const hitLabel = hit.closest("label");
-  return choiceClick && hitLabel !== null && isLabelElement(hitLabel) && hitLabel.control === target;
+  return (
+    choiceClick &&
+    hitLabel !== null &&
+    isLabelElement(hitLabel) &&
+    hitLabel.control === target
+  );
 }
 
 function describeHitElement(element: Element | null): string {
   if (!element) return "nothing hit-testable";
   const id = element.id ? `#${element.id.slice(0, 40)}` : "";
-  const classes = typeof element.className === "string"
-    ? element.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).map((name) => `.${name.slice(0, 40)}`).join("")
-    : "";
+  const classes =
+    typeof element.className === "string"
+      ? element.className
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean)
+          .slice(0, 2)
+          .map((name) => `.${name.slice(0, 40)}`)
+          .join("")
+      : "";
   const role = element.getAttribute("role");
-  const text = (element.getAttribute("aria-label") || element.textContent || "").replace(/\s+/g, " ").trim().slice(0, 40);
+  const text = (element.getAttribute("aria-label") || element.textContent || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 40);
   return `<${element.tagName.toLowerCase()}${id}${classes}${role ? ` role=${role}` : ""}>${text ? ` "${text}"` : ""}`;
 }
 
@@ -235,7 +384,7 @@ async function withFreshObservation(
     if (result.recoverable) {
       return {
         ...result,
-        observation: observePage()
+        observation: observePage(),
       };
     }
     return result;
@@ -248,15 +397,20 @@ async function withFreshObservation(
   else await sleep(120);
   return {
     ...result,
-    observation: observePage()
+    observation: observePage(),
   };
 }
 
 async function waitForInteraction(action: AgentAction): Promise<void> {
-  const target = action.elementId ? getMappedElement(action.elementId) : undefined;
+  const target = action.elementId
+    ? getMappedElement(action.elementId)
+    : undefined;
   const owner = target?.ownerDocument || document;
   const view = owner.defaultView || window;
-  const autocomplete = action.type === "fill" && (target?.getAttribute("role") === "combobox" || target?.hasAttribute("aria-autocomplete"));
+  const autocomplete =
+    action.type === "fill" &&
+    (target?.getAttribute("role") === "combobox" ||
+      target?.hasAttribute("aria-autocomplete"));
   await new Promise<void>((resolve) => {
     let frame: number | undefined;
     let frames = 0;
@@ -271,17 +425,38 @@ async function waitForInteraction(action: AgentAction): Promise<void> {
     const deadline = view.setTimeout(finish, autocomplete ? 200 : 80);
     const check = () => {
       frames += 1;
-      const ids = (target?.getAttribute("aria-controls") || target?.getAttribute("aria-owns") || "").split(/\s+/).filter(Boolean);
-      const roots: ParentNode[] = ids.length ? ids.map((id) => owner.getElementById(id)).filter((element): element is HTMLElement => Boolean(element)) : [owner];
-      const ready = !autocomplete || roots.some((root) => Array.from(root.querySelectorAll<HTMLElement>('[role="option"]')).some(isVisibleElement));
+      const ids = (
+        target?.getAttribute("aria-controls") ||
+        target?.getAttribute("aria-owns") ||
+        ""
+      )
+        .split(/\s+/)
+        .filter(Boolean);
+      const roots: ParentNode[] = ids.length
+        ? ids
+            .map((id) => owner.getElementById(id))
+            .filter((element): element is HTMLElement => Boolean(element))
+        : [owner];
+      const ready =
+        !autocomplete ||
+        roots.some((root) =>
+          Array.from(
+            root.querySelectorAll<HTMLElement>('[role="option"]'),
+          ).some(isVisibleElement),
+        );
       if (frames >= 2 && ready) finish();
       else frame = view.requestAnimationFrame(check);
     };
-    if (typeof view.requestAnimationFrame === "function") frame = view.requestAnimationFrame(check);
+    if (typeof view.requestAnimationFrame === "function")
+      frame = view.requestAnimationFrame(check);
   });
 }
 
-function clickElement(elementId?: string, checked?: boolean, trusted = false): ContentActionResult {
+function clickElement(
+  elementId?: string,
+  checked?: boolean,
+  trusted = false,
+): ContentActionResult {
   const lookup = requireElement(elementId);
   if (!lookup.ok) {
     return lookup;
@@ -290,57 +465,98 @@ function clickElement(elementId?: string, checked?: boolean, trusted = false): C
   const element = lookup.value;
   const target = getBestActivationTarget(element);
   const current = getChoiceState(target);
-  const nativeChoice = isInputElement(target) && (target.type === "checkbox" || target.type === "radio");
+  const nativeChoice =
+    isInputElement(target) &&
+    (target.type === "checkbox" || target.type === "radio");
   // A repeated click must not undo an answer, so unticking has to be asked for.
   const wanted = checked ?? (nativeChoice ? true : undefined);
   if (checked !== undefined && current === checked) {
     return {
       ok: true,
-      message: `${describeElement(target)} is already ${current ? "selected" : "not selected"}, so it was not clicked.`
+      message: `${describeElement(target)} is already ${current ? "selected" : "not selected"}, so it was not clicked.`,
     };
   }
   if (nativeChoice && current && wanted) {
     return {
       ok: true,
       message: `${describeElement(target)} is already selected, so it was not clicked.${
-        target.type === "checkbox" ? " To untick it, use click with checked=false." : ""
-      }`
+        target.type === "checkbox"
+          ? " To untick it, use click with checked=false."
+          : ""
+      }`,
     };
   }
   if (checked === false && isInputElement(target) && target.type === "radio") {
-    return { ok: false, recoverable: true, notExecuted: true, message: "A radio option cannot be unticked. Select another option instead." };
+    return {
+      ok: false,
+      recoverable: true,
+      notExecuted: true,
+      message:
+        "A radio option cannot be unticked. Select another option instead.",
+    };
   }
 
   const message = `${checked === false ? "Unticked" : "Clicked"} ${describeElement(element)}.`;
   // A real click would open a native list or file dialog, which the agent cannot use.
-  const opensNativeUi = isSelectElement(target) || (isInputElement(target) && target.type === "file");
+  const opensNativeUi =
+    isSelectElement(target) ||
+    (isInputElement(target) && target.type === "file");
   if (trusted && !opensNativeUi) {
     const surface = getChoiceClickSurface(target);
     prepareElement(surface);
-    return { ok: true, message, trustedInput: { kind: "click", ...getWindowPoint(surface) } };
+    return {
+      ok: true,
+      message,
+      trustedInput: { kind: "click", ...getWindowPoint(surface) },
+    };
   }
   activateElement(element, wanted);
   return { ok: true, message };
 }
 
-function hoverElement(elementId: string | undefined, trusted: boolean): ContentActionResult {
+function hoverElement(
+  elementId: string | undefined,
+  trusted: boolean,
+): ContentActionResult {
   const lookup = requireElement(elementId);
   if (!lookup.ok) return lookup;
   const element = lookup.value;
-  element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  element.scrollIntoView({
+    block: "center",
+    inline: "center",
+    behavior: "instant",
+  });
   const message = `Pointed at ${describeElement(element)}. Anything it opened is in the new observation.`;
-  if (trusted) return { ok: true, message, trustedInput: { kind: "hover", ...getWindowPoint(element) } };
+  if (trusted)
+    return {
+      ok: true,
+      message,
+      trustedInput: { kind: "hover", ...getWindowPoint(element) },
+    };
 
   const { clientX, clientY } = getElementCenter(element);
-  const init: PointerEventInit = { bubbles: true, cancelable: true, composed: true, clientX, clientY, pointerType: "mouse", view: element.ownerDocument.defaultView };
+  const init: PointerEventInit = {
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+    clientX,
+    clientY,
+    pointerType: "mouse",
+    view: element.ownerDocument.defaultView,
+  };
   element.dispatchEvent(new PointerEvent("pointerover", init));
   element.dispatchEvent(new MouseEvent("mouseover", init));
   // Enter events do not bubble, so every ancestor gets its own, from the outside in.
   const ancestors: Element[] = [];
-  for (let node: Element | null = element; node; node = node.parentElement) ancestors.unshift(node);
+  for (let node: Element | null = element; node; node = node.parentElement)
+    ancestors.unshift(node);
   for (const node of ancestors) {
-    node.dispatchEvent(new PointerEvent("pointerenter", { ...init, bubbles: false }));
-    node.dispatchEvent(new MouseEvent("mouseenter", { ...init, bubbles: false }));
+    node.dispatchEvent(
+      new PointerEvent("pointerenter", { ...init, bubbles: false }),
+    );
+    node.dispatchEvent(
+      new MouseEvent("mouseenter", { ...init, bubbles: false }),
+    );
   }
   element.dispatchEvent(new PointerEvent("pointermove", init));
   element.dispatchEvent(new MouseEvent("mousemove", init));
@@ -355,42 +571,83 @@ export interface PointTarget {
 
 // Finds what a click_at position hits, looking inside same-origin frames.
 export function getPointTarget(action: AgentAction): PointTarget | undefined {
-  let clientX = Math.min(((action.x ?? 0) / 1000) * window.innerWidth, window.innerWidth - 1);
-  let clientY = Math.min(((action.y ?? 0) / 1000) * window.innerHeight, window.innerHeight - 1);
+  let clientX = Math.min(
+    ((action.x ?? 0) / 1000) * window.innerWidth,
+    window.innerWidth - 1,
+  );
+  let clientY = Math.min(
+    ((action.y ?? 0) / 1000) * window.innerHeight,
+    window.innerHeight - 1,
+  );
   let element = getHitElement(document, clientX, clientY);
-  while (isHtmlElement(element) && isIframeElement(element) && element.contentDocument) {
+  while (
+    isHtmlElement(element) &&
+    isIframeElement(element) &&
+    element.contentDocument
+  ) {
     const rect = element.getBoundingClientRect();
     clientX -= rect.left + element.clientLeft;
     clientY -= rect.top + element.clientTop;
     element = getHitElement(element.contentDocument, clientX, clientY);
   }
   // Icons are often SVG shapes inside the control.
-  if (element && !isHtmlElement(element)) element = element.closest("svg")?.parentElement || null;
+  if (element && !isHtmlElement(element))
+    element = element.closest("svg")?.parentElement || null;
   return isHtmlElement(element) ? { element, clientX, clientY } : undefined;
 }
 
-function clickAtPoint(action: AgentAction, trusted: boolean): ContentActionResult {
+function clickAtPoint(
+  action: AgentAction,
+  trusted: boolean,
+): ContentActionResult {
   const target = getPointTarget(action);
   if (!target) {
-    return { ok: false, recoverable: true, notExecuted: true, message: "Nothing on the page can be clicked at that position." };
+    return {
+      ok: false,
+      recoverable: true,
+      notExecuted: true,
+      message: "Nothing on the page can be clicked at that position.",
+    };
   }
   const { element, clientX, clientY } = target;
   if (isIframeElement(element)) {
-    return { ok: false, recoverable: true, notExecuted: true, message: "That position is inside an embedded frame from another site. Use the frame's element IDs instead." };
+    return {
+      ok: false,
+      recoverable: true,
+      notExecuted: true,
+      message:
+        "That position is inside an embedded frame from another site. Use the frame's element IDs instead.",
+    };
   }
   const message = `Clicked ${describeElement(element)} at the given position.`;
   if (trusted) {
-    return { ok: true, message, trustedInput: {
-      kind: "click",
-      x: ((action.x ?? 0) / 1000) * window.innerWidth,
-      y: ((action.y ?? 0) / 1000) * window.innerHeight,
-    } };
+    return {
+      ok: true,
+      message,
+      trustedInput: {
+        kind: "click",
+        x: ((action.x ?? 0) / 1000) * window.innerWidth,
+        y: ((action.y ?? 0) / 1000) * window.innerHeight,
+      },
+    };
   }
-  element.closest<HTMLElement>("a[href],button,input,select,textarea,[tabindex],[contenteditable='true']")?.focus({ preventScroll: true });
+  element
+    .closest<HTMLElement>(
+      "a[href],button,input,select,textarea,[tabindex],[contenteditable='true']",
+    )
+    ?.focus({ preventScroll: true });
   dispatchPointerSequence(element, { clientX, clientY });
-  element.dispatchEvent(new MouseEvent("click", {
-    bubbles: true, cancelable: true, composed: true, clientX, clientY, detail: 1, view: element.ownerDocument.defaultView
-  }));
+  element.dispatchEvent(
+    new MouseEvent("click", {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      clientX,
+      clientY,
+      detail: 1,
+      view: element.ownerDocument.defaultView,
+    }),
+  );
   return { ok: true, message };
 }
 
@@ -411,12 +668,17 @@ function getWindowPoint(element: HTMLElement): { x: number; y: number } {
   return { x, y };
 }
 
-async function clickMultipleElements(elementIds?: string[], checked = true): Promise<ContentActionResult> {
-  const uniqueElementIds = Array.from(new Set(elementIds || [])).filter(Boolean);
+async function clickMultipleElements(
+  elementIds?: string[],
+  checked = true,
+): Promise<ContentActionResult> {
+  const uniqueElementIds = Array.from(new Set(elementIds || [])).filter(
+    Boolean,
+  );
   if (uniqueElementIds.length === 0) {
     return {
       ok: false,
-      message: "multi_click requires at least one elementId in elementIds."
+      message: "multi_click requires at least one elementId in elementIds.",
     };
   }
 
@@ -427,7 +689,7 @@ async function clickMultipleElements(elementIds?: string[], checked = true): Pro
       return {
         ok: false,
         recoverable: lookup.recoverable,
-        message: `Could not multi-click ${elementId}: ${lookup.message}`
+        message: `Could not multi-click ${elementId}: ${lookup.message}`,
       };
     }
     elements.push(lookup.value);
@@ -447,16 +709,18 @@ async function clickMultipleElements(elementIds?: string[], checked = true): Pro
     await sleep(80);
   }
 
-  const skippedMessage = skipped.length ? ` Skipped already ${checked ? "selected" : "unselected"}: ${skipped.join(", ")}.` : "";
+  const skippedMessage = skipped.length
+    ? ` Skipped already ${checked ? "selected" : "unselected"}: ${skipped.join(", ")}.`
+    : "";
   return {
     ok: true,
-    message: `${checked ? "Selected" : "Unselected"} ${clicked.length} option${clicked.length === 1 ? "" : "s"}: ${clicked.join(", ") || "none"}.${skippedMessage}`
+    message: `${checked ? "Selected" : "Unselected"} ${clicked.length} option${clicked.length === 1 ? "" : "s"}: ${clicked.join(", ") || "none"}.${skippedMessage}`,
   };
 }
 
 async function dragElementToTarget(
   sourceElementId: string | undefined,
-  targetElementId: string | undefined
+  targetElementId: string | undefined,
 ): Promise<ContentActionResult> {
   const sourceLookup = requireElement(sourceElementId);
   if (!sourceLookup.ok) {
@@ -485,7 +749,8 @@ async function dragElementToTarget(
   const endPoint = getElementCenter(target);
 
   for (const point of interpolatePoints(startPoint, endPoint, 8)) {
-    const hoverTarget = getElementAtPoint(point, source.ownerDocument) || target;
+    const hoverTarget =
+      getElementAtPoint(point, source.ownerDocument) || target;
     dispatchPointerDragEvent(hoverTarget, "pointermove", point, true);
     dispatchMouseDragEvent(hoverTarget, "mousemove", point, true);
     dispatchDragEvent(hoverTarget, "dragover", dataTransfer, point);
@@ -501,29 +766,32 @@ async function dragElementToTarget(
 
   return {
     ok: true,
-    message: `Dragged ${describeElement(source)} to ${describeElement(target)}.`
+    message: `Dragged ${describeElement(source)} to ${describeElement(target)}.`,
   };
 }
 
 async function dragMultipleElementsToTargets(
-  dragPairs: AgentAction["dragPairs"]
+  dragPairs: AgentAction["dragPairs"],
 ): Promise<ContentActionResult> {
   if (!dragPairs?.length) {
     return {
       ok: false,
-      message: "multi_drag requires at least one drag pair."
+      message: "multi_drag requires at least one drag pair.",
     };
   }
 
   const completed: string[] = [];
   for (let index = 0; index < dragPairs.length; index += 1) {
     const pair = dragPairs[index];
-    const result = await dragElementToTarget(pair.elementId, pair.targetElementId);
+    const result = await dragElementToTarget(
+      pair.elementId,
+      pair.targetElementId,
+    );
     if (!result.ok) {
       return {
         ok: false,
         recoverable: result.recoverable,
-        message: `Could not finish multi_drag pair ${index + 1}: ${result.message}`
+        message: `Could not finish multi_drag pair ${index + 1}: ${result.message}`,
       };
     }
 
@@ -533,17 +801,21 @@ async function dragMultipleElementsToTargets(
 
   return {
     ok: true,
-    message: `Completed ${completed.length} drag/drop action${completed.length === 1 ? "" : "s"}: ${completed.join("; ")}.`
+    message: `Completed ${completed.length} drag/drop action${completed.length === 1 ? "" : "s"}: ${completed.join("; ")}.`,
   };
 }
 
-async function uploadStagedFile(elementId: string | undefined, fileId: string | undefined): Promise<ContentActionResult> {
+async function uploadStagedFile(
+  elementId: string | undefined,
+  fileId: string | undefined,
+): Promise<ContentActionResult> {
   const stagedFiles = await loadStagedUploadFiles();
   if (stagedFiles.length === 0) {
     return {
       ok: false,
       recoverable: true,
-      message: "No staged upload file is available. Choose a file in the side panel before using upload_file."
+      message:
+        "No staged upload file is available. Choose a file in the side panel before using upload_file.",
     };
   }
 
@@ -555,11 +827,13 @@ async function uploadStagedFile(elementId: string | undefined, fileId: string | 
     return {
       ok: false,
       recoverable: true,
-      message: `The requested staged file ${fileId} is not available. Current staged files: ${available}.`
+      message: `The requested staged file ${fileId} is not available. Current staged files: ${available}.`,
     };
   }
 
-  const lookup = elementId ? requireElement(elementId) : findFirstAvailableFileInput();
+  const lookup = elementId
+    ? requireElement(elementId)
+    : findFirstAvailableFileInput();
   if (!lookup.ok) {
     return lookup;
   }
@@ -569,7 +843,8 @@ async function uploadStagedFile(elementId: string | undefined, fileId: string | 
     return {
       ok: false,
       recoverable: true,
-      message: "Could not find a file input related to the target element. Pick a visible upload button/label or input[type=file]."
+      message:
+        "Could not find a file input related to the target element. Pick a visible upload button/label or input[type=file].",
     };
   }
 
@@ -577,7 +852,7 @@ async function uploadStagedFile(elementId: string | undefined, fileId: string | 
     return {
       ok: false,
       recoverable: true,
-      message: "The target file input is disabled."
+      message: "The target file input is disabled.",
     };
   }
 
@@ -586,15 +861,22 @@ async function uploadStagedFile(elementId: string | undefined, fileId: string | 
   dataTransfer.items.add(file);
   fileInput.files = dataTransfer.files;
   dispatchInputEvent(fileInput);
-  fileInput.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+  fileInput.dispatchEvent(
+    new Event("change", { bubbles: true, composed: true }),
+  );
 
   return {
     ok: true,
-    message: `Uploaded staged file "${stagedFile.name}" into ${describeElement(fileInput)}.`
+    message: `Uploaded staged file "${stagedFile.name}" into ${describeElement(fileInput)}.`,
   };
 }
 
-async function typeIntoElement(elementId: string | undefined, text: string, action?: AgentAction, trusted = false): Promise<ContentActionResult> {
+async function typeIntoElement(
+  elementId: string | undefined,
+  text: string,
+  action?: AgentAction,
+  trusted = false,
+): Promise<ContentActionResult> {
   const lookup = requireElement(elementId);
   if (!lookup.ok) {
     return lookup;
@@ -610,8 +892,18 @@ async function typeIntoElement(elementId: string | undefined, text: string, acti
 
   if (action?.guard) {
     const refusal = validateActionGuard(action, true);
-    if (refusal || (editable && (editable.hasAttribute("readonly") || editable.getAttribute("aria-readonly") === "true"))) {
-      return { ok: false, recoverable: true, message: refusal || "The focused field is read-only. Nothing was typed." };
+    if (
+      refusal ||
+      (editable &&
+        (editable.hasAttribute("readonly") ||
+          editable.getAttribute("aria-readonly") === "true"))
+    ) {
+      return {
+        ok: false,
+        recoverable: true,
+        message:
+          refusal || "The focused field is read-only. Nothing was typed.",
+      };
     }
   }
 
@@ -620,7 +912,7 @@ async function typeIntoElement(elementId: string | undefined, text: string, acti
       ok: false,
       recoverable: true,
       message:
-        "The target element is not editable and no related editable field became active. Refreshed the page context; choose a visible empty fillable control, the focused editable field, or click the wrapper before filling."
+        "The target element is not editable and no related editable field became active. Refreshed the page context; choose a visible empty fillable control, the focused editable field, or click the wrapper before filling.",
     };
   }
 
@@ -632,7 +924,11 @@ async function typeIntoElement(elementId: string | undefined, text: string, acti
   }
   const message = `${replace ? "Replaced the value of" : "Typed into"} ${describeElement(editable)}.`;
   // Date, number and similar fields do not accept inserted text.
-  const acceptsText = !isInputElement(editable) || ["text", "search", "email", "url", "tel", "password"].includes(editable.type);
+  const acceptsText =
+    !isInputElement(editable) ||
+    ["text", "search", "email", "url", "tel", "password"].includes(
+      editable.type,
+    );
   if (trusted && text && acceptsText) {
     selectEditableContent(editable);
     return { ok: true, message, trustedInput: { kind: "text", text } };
@@ -643,7 +939,7 @@ async function typeIntoElement(elementId: string | undefined, text: string, acti
     dispatchFormEvents(editable);
     return {
       ok: true,
-      message
+      message,
     };
   }
 
@@ -652,20 +948,26 @@ async function typeIntoElement(elementId: string | undefined, text: string, acti
     dispatchFormEvents(editable);
     return {
       ok: true,
-      message
+      message,
     };
   }
 
   if (editable.isContentEditable) {
     // Rich text editors follow editing commands, not direct changes to their content.
     selectEditableContent(editable);
-    if (!editable.ownerDocument.execCommand?.(text ? "insertText" : "delete", false, text)) {
+    if (
+      !editable.ownerDocument.execCommand?.(
+        text ? "insertText" : "delete",
+        false,
+        text,
+      )
+    ) {
       editable.textContent = text;
       dispatchInputEvent(editable);
     }
     return {
       ok: true,
-      message
+      message,
     };
   }
 
@@ -673,11 +975,13 @@ async function typeIntoElement(elementId: string | undefined, text: string, acti
     ok: false,
     recoverable: true,
     message:
-      "The resolved target is not editable. Refreshed the page context; choose a current visible empty fillable control next."
+      "The resolved target is not editable. Refreshed the page context; choose a current visible empty fillable control next.",
   };
 }
 
-async function resolveTextEditableTarget(element: HTMLElement): Promise<TextEditableElement | undefined> {
+async function resolveTextEditableTarget(
+  element: HTMLElement,
+): Promise<TextEditableElement | undefined> {
   const activeBefore = getDeepActiveElement(element.ownerDocument);
   const initialTarget =
     getTextEditableElement(element) ||
@@ -685,10 +989,18 @@ async function resolveTextEditableTarget(element: HTMLElement): Promise<TextEdit
     findNestedTextEditable(element) ||
     findNearbyTextEditable(element);
 
-  for (const activationTarget of getEditableActivationTargets(element, initialTarget)) {
+  for (const activationTarget of getEditableActivationTargets(
+    element,
+    initialTarget,
+  )) {
     activateForTyping(activationTarget);
 
-    const activeEditable = await waitForActiveTextEditable(element, activeBefore, initialTarget, 260);
+    const activeEditable = await waitForActiveTextEditable(
+      element,
+      activeBefore,
+      initialTarget,
+      260,
+    );
     if (activeEditable) {
       return activeEditable;
     }
@@ -704,14 +1016,24 @@ async function resolveTextEditableTarget(element: HTMLElement): Promise<TextEdit
   }
 
   const activeEditable = getActiveTextEditable(element.ownerDocument);
-  if (activeEditable && isLikelyEditableForTarget(element, activeEditable, activeBefore, initialTarget)) {
+  if (
+    activeEditable &&
+    isLikelyEditableForTarget(
+      element,
+      activeEditable,
+      activeBefore,
+      initialTarget,
+    )
+  ) {
     return activeEditable;
   }
 
   return initialTarget || findNearbyTextEditable(element);
 }
 
-function getTextEditableElement(element: HTMLElement): TextEditableElement | undefined {
+function getTextEditableElement(
+  element: HTMLElement,
+): TextEditableElement | undefined {
   if (!isVisibleElement(element) || isDisabled(element)) {
     return undefined;
   }
@@ -748,10 +1070,12 @@ function normalizeTypedValue(value: string): string {
   return value.replace(/\s+/g, " ").trim();
 }
 
-function skipAlreadyFilledField(editable: TextEditableElement): ContentActionResult {
+function skipAlreadyFilledField(
+  editable: TextEditableElement,
+): ContentActionResult {
   return {
     ok: true,
-    message: `Skipped typing because ${describeElement(editable)} already has a value. No automatic Tab or focus advance was performed. To change it, use fill with replace=true.`
+    message: `Skipped typing because ${describeElement(editable)} already has a value. No automatic Tab or focus advance was performed. To change it, use fill with replace=true.`,
   };
 }
 
@@ -763,7 +1087,9 @@ function selectEditableContent(editable: TextEditableElement): void {
   editable.ownerDocument.getSelection()?.selectAllChildren(editable);
 }
 
-function findNestedTextEditable(element: HTMLElement): TextEditableElement | undefined {
+function findNestedTextEditable(
+  element: HTMLElement,
+): TextEditableElement | undefined {
   const nestedElements = queryDescendants(element, textEditableSelector);
   for (const nested of nestedElements) {
     const editable = getTextEditableElement(nested);
@@ -775,7 +1101,10 @@ function findNestedTextEditable(element: HTMLElement): TextEditableElement | und
   return undefined;
 }
 
-function findFileInputTarget(element: HTMLElement, visited = new Set<HTMLElement>()): HTMLInputElement | undefined {
+function findFileInputTarget(
+  element: HTMLElement,
+  visited = new Set<HTMLElement>(),
+): HTMLInputElement | undefined {
   if (visited.has(element)) {
     return undefined;
   }
@@ -786,17 +1115,30 @@ function findFileInputTarget(element: HTMLElement, visited = new Set<HTMLElement
   }
 
   const labelControl = isLabelElement(element) ? element.control : undefined;
-  if (labelControl && isInputElement(labelControl) && labelControl.type === "file") {
+  if (
+    labelControl &&
+    isInputElement(labelControl) &&
+    labelControl.type === "file"
+  ) {
     return labelControl;
   }
 
   const closestLabel = element.closest("label");
-  const closestLabelControl = closestLabel && isLabelElement(closestLabel) ? closestLabel.control : undefined;
-  if (closestLabelControl && isInputElement(closestLabelControl) && closestLabelControl.type === "file") {
+  const closestLabelControl =
+    closestLabel && isLabelElement(closestLabel)
+      ? closestLabel.control
+      : undefined;
+  if (
+    closestLabelControl &&
+    isInputElement(closestLabelControl) &&
+    closestLabelControl.type === "file"
+  ) {
     return closestLabelControl;
   }
 
-  const nestedFileInput = queryDescendants(element, fileInputSelector).find(isInputElement);
+  const nestedFileInput = queryDescendants(element, fileInputSelector).find(
+    isInputElement,
+  );
   if (nestedFileInput) {
     return nestedFileInput;
   }
@@ -812,7 +1154,9 @@ function findFileInputTarget(element: HTMLElement, visited = new Set<HTMLElement
   return nearbyFileInput;
 }
 
-function findNearbyFileInput(element: HTMLElement): HTMLInputElement | undefined {
+function findNearbyFileInput(
+  element: HTMLElement,
+): HTMLInputElement | undefined {
   let bestMatch: { input: HTMLInputElement; score: number } | undefined;
   for (const input of getAvailableFileInputs(element.ownerDocument)) {
     const score = scoreNearbyEditable(element, input);
@@ -832,7 +1176,10 @@ function findFirstAvailableFileInput(): ElementLookup {
   return {
     ok: false,
     recoverable: true,
-    message: inputs.length === 0 ? "No file input was found on the page." : "Multiple file inputs were found. Provide the target elementId."
+    message:
+      inputs.length === 0
+        ? "No file input was found on the page."
+        : "Multiple file inputs were found. Provide the target elementId.",
   };
 }
 
@@ -842,10 +1189,14 @@ function getAvailableFileInputs(ownerDocument = document): HTMLInputElement[] {
     .filter((input) => !input.disabled);
 }
 
-function getAssociatedTextEditable(element: HTMLElement): TextEditableElement | undefined {
+function getAssociatedTextEditable(
+  element: HTMLElement,
+): TextEditableElement | undefined {
   const associatedElements = getAssociatedElements(element);
   for (const associatedElement of associatedElements) {
-    const editable = getTextEditableElement(associatedElement) || findNestedTextEditable(associatedElement);
+    const editable =
+      getTextEditableElement(associatedElement) ||
+      findNestedTextEditable(associatedElement);
     if (editable) {
       return editable;
     }
@@ -862,7 +1213,11 @@ function getAssociatedElements(element: HTMLElement): HTMLElement[] {
   }
 
   const closestLabel = element.closest("label");
-  if (closestLabel && isLabelElement(closestLabel) && isHtmlElement(closestLabel.control)) {
+  if (
+    closestLabel &&
+    isLabelElement(closestLabel) &&
+    isHtmlElement(closestLabel.control)
+  ) {
     elements.push(closestLabel.control);
   }
 
@@ -870,7 +1225,7 @@ function getAssociatedElements(element: HTMLElement): HTMLElement[] {
     element.getAttribute("for"),
     element.getAttribute("aria-controls"),
     element.getAttribute("aria-owns"),
-    element.getAttribute("aria-activedescendant")
+    element.getAttribute("aria-activedescendant"),
   ]
     .filter((value): value is string => Boolean(value))
     .flatMap((value) => value.split(/\s+/));
@@ -887,21 +1242,28 @@ function getAssociatedElements(element: HTMLElement): HTMLElement[] {
 
 function getEditableActivationTargets(
   originalElement: HTMLElement,
-  editable?: TextEditableElement
+  editable?: TextEditableElement,
 ): HTMLElement[] {
   const targets: HTMLElement[] = [];
-  const labelControl = isLabelElement(originalElement) ? originalElement.control : undefined;
+  const labelControl = isLabelElement(originalElement)
+    ? originalElement.control
+    : undefined;
   if (isHtmlElement(labelControl)) {
     targets.push(originalElement);
   }
 
-  const wrapper = editable ? findLikelyEditableWrapper(editable, originalElement) : undefined;
+  const wrapper = editable
+    ? findLikelyEditableWrapper(editable, originalElement)
+    : undefined;
   if (wrapper) {
     targets.push(wrapper);
   }
 
   const nearestContext = originalElement.closest(editableContextSelector);
-  if (isHtmlElement(nearestContext) && isLikelyEditableWrapper(nearestContext)) {
+  if (
+    isHtmlElement(nearestContext) &&
+    isLikelyEditableWrapper(nearestContext)
+  ) {
     targets.push(nearestContext);
   }
 
@@ -911,16 +1273,25 @@ function getEditableActivationTargets(
     targets.push(editable);
   }
 
-  return uniqueElements(targets).filter((target) => isVisibleElement(target) && !isDisabled(target));
+  return uniqueElements(targets).filter(
+    (target) => isVisibleElement(target) && !isDisabled(target),
+  );
 }
 
-function findLikelyEditableWrapper(editable: HTMLElement, boundary: HTMLElement): HTMLElement | undefined {
+function findLikelyEditableWrapper(
+  editable: HTMLElement,
+  boundary: HTMLElement,
+): HTMLElement | undefined {
   let current = editable.parentElement;
   let depth = 0;
 
   const rootBoundary = getRootBoundaryElement(editable);
   while (current && current !== rootBoundary && depth < 5) {
-    if (current === boundary || current.contains(boundary) || boundary.contains(current)) {
+    if (
+      current === boundary ||
+      current.contains(boundary) ||
+      boundary.contains(current)
+    ) {
       if (isLikelyEditableWrapper(current)) {
         return current;
       }
@@ -941,7 +1312,9 @@ function isLikelyEditableWrapper(element: HTMLElement): boolean {
     role === "combobox" ||
     element.tabIndex >= 0 ||
     element.hasAttribute("onclick") ||
-    /InputBase|OutlinedInput|FilledInput|FormControl|Autocomplete|Select|TextField|field|input|control/i.test(className)
+    /InputBase|OutlinedInput|FilledInput|FormControl|Autocomplete|Select|TextField|field|input|control/i.test(
+      className,
+    )
   );
 }
 
@@ -949,13 +1322,21 @@ async function waitForActiveTextEditable(
   originalElement: HTMLElement,
   activeBefore: HTMLElement | undefined,
   initialTarget: TextEditableElement | undefined,
-  timeoutMs: number
+  timeoutMs: number,
 ): Promise<TextEditableElement | undefined> {
   const startedAt = Date.now();
 
   while (Date.now() - startedAt <= timeoutMs) {
     const activeEditable = getActiveTextEditable(originalElement.ownerDocument);
-    if (activeEditable && isLikelyEditableForTarget(originalElement, activeEditable, activeBefore, initialTarget)) {
+    if (
+      activeEditable &&
+      isLikelyEditableForTarget(
+        originalElement,
+        activeEditable,
+        activeBefore,
+        initialTarget,
+      )
+    ) {
       return activeEditable;
     }
 
@@ -965,26 +1346,37 @@ async function waitForActiveTextEditable(
   return undefined;
 }
 
-function getActiveTextEditable(ownerDocument = document): TextEditableElement | undefined {
+function getActiveTextEditable(
+  ownerDocument = document,
+): TextEditableElement | undefined {
   const activeElement = getDeepActiveElement(ownerDocument);
   if (!activeElement) {
     return undefined;
   }
 
-  return getTextEditableElement(activeElement) || findNestedTextEditable(activeElement);
+  return (
+    getTextEditableElement(activeElement) ||
+    findNestedTextEditable(activeElement)
+  );
 }
 
 function isLikelyEditableForTarget(
   originalElement: HTMLElement,
   editable: TextEditableElement,
   activeBefore: HTMLElement | undefined,
-  initialTarget: TextEditableElement | undefined
+  initialTarget: TextEditableElement | undefined,
 ): boolean {
-  if (editable === initialTarget || originalElement === editable || originalElement.contains(editable)) {
+  if (
+    editable === initialTarget ||
+    originalElement === editable ||
+    originalElement.contains(editable)
+  ) {
     return true;
   }
 
-  const activeChanged = !activeBefore || (editable !== activeBefore && !editable.contains(activeBefore));
+  const activeChanged =
+    !activeBefore ||
+    (editable !== activeBefore && !editable.contains(activeBefore));
   if (activeChanged) {
     return true;
   }
@@ -992,7 +1384,9 @@ function isLikelyEditableForTarget(
   return areElementsInSameEditableContext(originalElement, editable);
 }
 
-function findNearbyTextEditable(element: HTMLElement): TextEditableElement | undefined {
+function findNearbyTextEditable(
+  element: HTMLElement,
+): TextEditableElement | undefined {
   let bestMatch: { editable: TextEditableElement; score: number } | undefined;
 
   for (const candidate of getVisibleTextEditableCandidates(element)) {
@@ -1005,7 +1399,9 @@ function findNearbyTextEditable(element: HTMLElement): TextEditableElement | und
   return bestMatch && bestMatch.score >= 35 ? bestMatch.editable : undefined;
 }
 
-function getVisibleTextEditableCandidates(source?: HTMLElement): TextEditableElement[] {
+function getVisibleTextEditableCandidates(
+  source?: HTMLElement,
+): TextEditableElement[] {
   const root = getSearchRoot(source);
   const candidates = queryRootDeep(root, textEditableSelector)
     .map(getTextEditableElement)
@@ -1014,7 +1410,10 @@ function getVisibleTextEditableCandidates(source?: HTMLElement): TextEditableEle
   return uniqueElements(candidates);
 }
 
-function scoreNearbyEditable(source: HTMLElement, candidate: TextEditableElement): number {
+function scoreNearbyEditable(
+  source: HTMLElement,
+  candidate: TextEditableElement,
+): number {
   let score = 0;
 
   if (source === candidate) {
@@ -1043,14 +1442,20 @@ function scoreNearbyEditable(source: HTMLElement, candidate: TextEditableElement
   if (Math.abs(sourceRect.top - candidateRect.top) < 90) {
     score += 20;
   }
-  if (candidateRect.top >= sourceRect.top - 40 && candidateRect.top <= sourceRect.bottom + 180) {
+  if (
+    candidateRect.top >= sourceRect.top - 40 &&
+    candidateRect.top <= sourceRect.bottom + 180
+  ) {
     score += 18;
   }
 
   return score;
 }
 
-function areElementsInSameEditableContext(a: HTMLElement, b: HTMLElement): boolean {
+function areElementsInSameEditableContext(
+  a: HTMLElement,
+  b: HTMLElement,
+): boolean {
   const aContext = getEditableContext(a);
   const bContext = getEditableContext(b);
   return Boolean(aContext && bContext && aContext === bContext);
@@ -1093,17 +1498,32 @@ function activateForTyping(element: HTMLElement): void {
 }
 
 function isTextEntryInput(element: HTMLInputElement): boolean {
-  return !element.readOnly && !["button", "submit", "reset", "checkbox", "radio", "file", "hidden"].includes(element.type);
+  return (
+    !element.readOnly &&
+    ![
+      "button",
+      "submit",
+      "reset",
+      "checkbox",
+      "radio",
+      "file",
+      "hidden",
+    ].includes(element.type)
+  );
 }
 
-async function pressKey(key: string, startingElementId?: string, trusted = false): Promise<ContentActionResult> {
+async function pressKey(
+  key: string,
+  startingElementId?: string,
+  trusted = false,
+): Promise<ContentActionResult> {
   const normalizedKey = normalizeAgentKey(key);
   if (!normalizedKey) {
     return {
       ok: false,
       recoverable: true,
       notExecuted: true,
-      message: `Unsupported or missing key. Use one of: ${AGENT_KEY_LIST}. No other key was substituted.`
+      message: `Unsupported or missing key. Use one of: ${AGENT_KEY_LIST}. No other key was substituted.`,
     };
   }
 
@@ -1118,33 +1538,54 @@ async function pressKey(key: string, startingElementId?: string, trusted = false
 
   const activeElement = getDeepActiveElement() || document.body;
   if (isIframeElement(activeElement)) {
-    return { ok: false, recoverable: true, notExecuted: true, message: "The focus is inside an embedded frame. Set elementId to the frame's element that should receive the key." };
+    return {
+      ok: false,
+      recoverable: true,
+      notExecuted: true,
+      message:
+        "The focus is inside an embedded frame. Set elementId to the frame's element that should receive the key.",
+    };
   }
   const pressed = `Pressed ${normalizedKey} in ${describeElement(activeElement)}.`;
   if (trusted) {
-    return { ok: true, message: pressed, trustedInput: { kind: "key", key: normalizedKey } };
+    return {
+      ok: true,
+      message: pressed,
+      trustedInput: { kind: "key", key: normalizedKey },
+    };
   }
-  const proceed = dispatchKeyboardEvent(activeElement, "keydown", normalizedKey);
+  const proceed = dispatchKeyboardEvent(
+    activeElement,
+    "keydown",
+    normalizedKey,
+  );
   if (normalizedKey !== "Tab" && normalizedKey !== "Shift+Tab") {
     if (proceed) performKeyDefault(activeElement, normalizedKey);
-    if (activeElement.isConnected) dispatchKeyboardEvent(activeElement, "keyup", normalizedKey);
+    if (activeElement.isConnected)
+      dispatchKeyboardEvent(activeElement, "keyup", normalizedKey);
     return { ok: true, message: pressed };
   }
 
-  const target = focusAdjacentElement(normalizedKey === "Shift+Tab", activeElement.ownerDocument);
+  const target = focusAdjacentElement(
+    normalizedKey === "Shift+Tab",
+    activeElement.ownerDocument,
+  );
   if (!target) {
     dispatchKeyboardEvent(activeElement, "keyup", normalizedKey);
     return {
       ok: false,
       recoverable: true,
-      message: "No next focusable element was found."
+      message: "No next focusable element was found.",
     };
   }
 
   dispatchKeyboardEvent(target, "keyup", normalizedKey);
   return {
     ok: true,
-    message: normalizedKey === "Shift+Tab" ? `Focused previous field ${describeElement(target)}.` : `Focused next field ${describeElement(target)}.`
+    message:
+      normalizedKey === "Shift+Tab"
+        ? `Focused previous field ${describeElement(target)}.`
+        : `Focused next field ${describeElement(target)}.`,
   };
 }
 
@@ -1152,7 +1593,7 @@ function focusStartingElement(elementId?: string): ContentActionResult {
   if (!elementId) {
     return {
       ok: true,
-      message: "Using current focused element."
+      message: "Using current focused element.",
     };
   }
 
@@ -1165,7 +1606,7 @@ function focusStartingElement(elementId?: string): ContentActionResult {
   prepareElement(focusTarget);
   return {
     ok: true,
-    message: `Focused ${describeElement(focusTarget)} before key press.`
+    message: `Focused ${describeElement(focusTarget)} before key press.`,
   };
 }
 
@@ -1176,21 +1617,29 @@ function performKeyDefault(element: HTMLElement, key: AgentKey): void {
     return;
   }
   if (key === "Escape") {
-    const dialog = element.closest<HTMLDialogElement>("dialog[open]") || element.ownerDocument.querySelector<HTMLDialogElement>("dialog[open]");
-    if (dialog?.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();
+    const dialog =
+      element.closest<HTMLDialogElement>("dialog[open]") ||
+      element.ownerDocument.querySelector<HTMLDialogElement>("dialog[open]");
+    if (dialog?.dispatchEvent(new Event("cancel", { cancelable: true })))
+      dialog.close();
     return;
   }
   if (isSelectElement(element)) {
     const options = Array.from(element.options);
-    const candidates = key === "ArrowUp" || key === "ArrowLeft"
-      ? options.slice(0, element.selectedIndex).reverse()
-      : options.slice(element.selectedIndex + 1);
+    const candidates =
+      key === "ArrowUp" || key === "ArrowLeft"
+        ? options.slice(0, element.selectedIndex).reverse()
+        : options.slice(element.selectedIndex + 1);
     const next = candidates.find((option) => !option.disabled);
     if (!next) return;
     element.selectedIndex = options.indexOf(next);
     dispatchFormEvents(element);
-  } else if (isInputElement(element) && !element.readOnly
-    && (element.type === "range" || (element.type === "number" && (key === "ArrowUp" || key === "ArrowDown")))) {
+  } else if (
+    isInputElement(element) &&
+    !element.readOnly &&
+    (element.type === "range" ||
+      (element.type === "number" && (key === "ArrowUp" || key === "ArrowDown")))
+  ) {
     if (key === "ArrowDown" || key === "ArrowLeft") element.stepDown();
     else element.stepUp();
     dispatchFormEvents(element);
@@ -1210,24 +1659,39 @@ function performEnter(element: HTMLElement): void {
     element.ownerDocument.execCommand?.("insertParagraph");
     return;
   }
-  if (isButtonElement(element) || isAnchorElement(element) || element.localName === "summary"
-    || (isInputElement(element) && ["submit", "image", "button", "reset"].includes(element.type))) {
+  if (
+    isButtonElement(element) ||
+    isAnchorElement(element) ||
+    element.localName === "summary" ||
+    (isInputElement(element) &&
+      ["submit", "image", "button", "reset"].includes(element.type))
+  ) {
     element.click();
     return;
   }
   if (!isInputElement(element) || !element.form) return;
   const controls = Array.from(element.form.elements) as HTMLElement[];
-  const submitter = controls.find((control) =>
-    (isButtonElement(control) && control.type === "submit") || control.matches("input[type='submit'],input[type='image']"));
+  const submitter = controls.find(
+    (control) =>
+      (isButtonElement(control) && control.type === "submit") ||
+      control.matches("input[type='submit'],input[type='image']"),
+  );
   if (submitter) {
     submitter.click();
     return;
   }
   // Without a submit button, browsers submit only a form with a single text field.
-  if (controls.filter((control) => control.matches(textEditableSelector)).length <= 1) element.form.requestSubmit();
+  if (
+    controls.filter((control) => control.matches(textEditableSelector))
+      .length <= 1
+  )
+    element.form.requestSubmit();
 }
 
-function focusAdjacentElement(reverse: boolean, ownerDocument = document): HTMLElement | undefined {
+function focusAdjacentElement(
+  reverse: boolean,
+  ownerDocument = document,
+): HTMLElement | undefined {
   const focusableElements = getKeyboardFocusableElements(ownerDocument);
   if (focusableElements.length === 0) {
     return undefined;
@@ -1236,7 +1700,10 @@ function focusAdjacentElement(reverse: boolean, ownerDocument = document): HTMLE
   const activeElement = getDeepActiveElement(ownerDocument);
   const currentIndex = activeElement
     ? focusableElements.findIndex(
-        (element) => element === activeElement || element.contains(activeElement) || activeElement.contains(element)
+        (element) =>
+          element === activeElement ||
+          element.contains(activeElement) ||
+          activeElement.contains(element),
       )
     : -1;
 
@@ -1255,9 +1722,17 @@ function getKeyboardFocusableElements(ownerDocument = document): HTMLElement[] {
   const seen = new Set<HTMLElement>();
   const focusableElements: HTMLElement[] = [];
 
-  for (const element of queryRootDeep(ownerDocument, keyboardFocusableSelector)) {
+  for (const element of queryRootDeep(
+    ownerDocument,
+    keyboardFocusableSelector,
+  )) {
     const focusTarget = getKeyboardFocusTarget(element);
-    if (!focusTarget || seen.has(focusTarget) || isDisabled(focusTarget) || !isVisibleElement(focusTarget)) {
+    if (
+      !focusTarget ||
+      seen.has(focusTarget) ||
+      isDisabled(focusTarget) ||
+      !isVisibleElement(focusTarget)
+    ) {
       continue;
     }
     seen.add(focusTarget);
@@ -1268,12 +1743,17 @@ function getKeyboardFocusableElements(ownerDocument = document): HTMLElement[] {
 }
 
 function getKeyboardFocusTarget(element: HTMLElement): HTMLElement | undefined {
-  const textEditable = getTextEditableElement(element) || findNestedTextEditable(element);
+  const textEditable =
+    getTextEditableElement(element) || findNestedTextEditable(element);
   if (textEditable) {
     return textEditable;
   }
 
-  if (isSelectElement(element) || isButtonElement(element) || isAnchorElement(element)) {
+  if (
+    isSelectElement(element) ||
+    isButtonElement(element) ||
+    isAnchorElement(element)
+  ) {
     return element;
   }
 
@@ -1285,7 +1765,11 @@ function getKeyboardFocusTarget(element: HTMLElement): HTMLElement | undefined {
 }
 
 // Returns false when the page handled the key itself.
-function dispatchKeyboardEvent(element: HTMLElement, type: "keydown" | "keyup", agentKey: AgentKey): boolean {
+function dispatchKeyboardEvent(
+  element: HTMLElement,
+  type: "keydown" | "keyup",
+  agentKey: AgentKey,
+): boolean {
   const key = agentKey === "Shift+Tab" ? "Tab" : agentKey;
   return element.dispatchEvent(
     new KeyboardEvent(type, {
@@ -1296,12 +1780,15 @@ function dispatchKeyboardEvent(element: HTMLElement, type: "keydown" | "keyup", 
       code: key,
       keyCode: KEY_CODES[key],
       which: KEY_CODES[key],
-      shiftKey: agentKey === "Shift+Tab"
-    })
+      shiftKey: agentKey === "Shift+Tab",
+    }),
   );
 }
 
-function selectOption(elementId: string | undefined, text: string): ContentActionResult {
+function selectOption(
+  elementId: string | undefined,
+  text: string,
+): ContentActionResult {
   const lookup = requireElement(elementId);
   if (!lookup.ok) {
     return lookup;
@@ -1312,22 +1799,29 @@ function selectOption(elementId: string | undefined, text: string): ContentActio
     return {
       ok: false,
       recoverable: true,
-      message: "The target element is not a select control and does not contain an associated select."
+      message:
+        "The target element is not a select control and does not contain an associated select.",
     };
   }
 
   return selectOptionFromElement(select, text);
 }
 
-function selectOptionFromElement(element: HTMLSelectElement, text: string): ContentActionResult {
-  const options = Array.from(element.options).filter((candidate) => !candidate.disabled && !candidate.closest("optgroup[disabled]"));
+function selectOptionFromElement(
+  element: HTMLSelectElement,
+  text: string,
+): ContentActionResult {
+  const options = Array.from(element.options).filter(
+    (candidate) =>
+      !candidate.disabled && !candidate.closest("optgroup[disabled]"),
+  );
   const normalizedText = normalizeSelectOptionText(text);
   const option =
     options.find(
       (candidate) =>
         candidate.value === text ||
         normalizeSelectOptionText(candidate.text) === normalizedText ||
-        normalizeSelectOptionText(candidate.label) === normalizedText
+        normalizeSelectOptionText(candidate.label) === normalizedText,
     ) || findNumberedSelectOption(options, text);
 
   if (!option) {
@@ -1337,7 +1831,7 @@ function selectOptionFromElement(element: HTMLSelectElement, text: string): Cont
       message: `Could not find select option "${text}". Available options: ${options
         .map((candidate) => candidate.text.trim() || candidate.value)
         .filter(Boolean)
-        .join(" | ")}.`
+        .join(" | ")}.`,
     };
   }
 
@@ -1346,7 +1840,7 @@ function selectOptionFromElement(element: HTMLSelectElement, text: string): Cont
   dispatchFormEvents(element);
   return {
     ok: true,
-    message: `Selected ${option.text || option.value}.`
+    message: `Selected ${option.text || option.value}.`,
   };
 }
 
@@ -1355,14 +1849,21 @@ function findSelectTarget(element: HTMLElement): HTMLSelectElement | undefined {
     return element;
   }
 
-  if (isLabelElement(element) && element.control && isSelectElement(element.control)) {
+  if (
+    isLabelElement(element) &&
+    element.control &&
+    isSelectElement(element.control)
+  ) {
     return element.control;
   }
 
   return queryDescendants(element, "select").find(isSelectElement);
 }
 
-function findNumberedSelectOption(options: HTMLOptionElement[], text: string): HTMLOptionElement | undefined {
+function findNumberedSelectOption(
+  options: HTMLOptionElement[],
+  text: string,
+): HTMLOptionElement | undefined {
   const requestedNumber = getLeadingOptionNumber(text);
   if (!requestedNumber) {
     return undefined;
@@ -1388,7 +1889,12 @@ function normalizeSelectOptionText(value: string): string {
 
 function createDragDataTransfer(source: HTMLElement): DataTransfer {
   const dataTransfer = new DataTransfer();
-  const text = source.innerText?.trim() || source.textContent?.trim() || source.getAttribute("aria-label") || source.id || "dragged item";
+  const text =
+    source.innerText?.trim() ||
+    source.textContent?.trim() ||
+    source.getAttribute("aria-label") ||
+    source.id ||
+    "dragged item";
   dataTransfer.effectAllowed = "move";
   dataTransfer.dropEffect = "move";
   dataTransfer.setData("text/plain", text);
@@ -1396,29 +1902,35 @@ function createDragDataTransfer(source: HTMLElement): DataTransfer {
   return dataTransfer;
 }
 
-function getElementCenter(element: HTMLElement): { clientX: number; clientY: number } {
+function getElementCenter(element: HTMLElement): {
+  clientX: number;
+  clientY: number;
+} {
   const rect = element.getBoundingClientRect();
   return {
     clientX: rect.left + Math.max(1, rect.width / 2),
-    clientY: rect.top + Math.max(1, rect.height / 2)
+    clientY: rect.top + Math.max(1, rect.height / 2),
   };
 }
 
 function interpolatePoints(
   start: { clientX: number; clientY: number },
   end: { clientX: number; clientY: number },
-  steps: number
+  steps: number,
 ): Array<{ clientX: number; clientY: number }> {
   return Array.from({ length: steps }, (_, index) => {
     const ratio = (index + 1) / steps;
     return {
       clientX: start.clientX + (end.clientX - start.clientX) * ratio,
-      clientY: start.clientY + (end.clientY - start.clientY) * ratio
+      clientY: start.clientY + (end.clientY - start.clientY) * ratio,
     };
   });
 }
 
-function getElementAtPoint(point: { clientX: number; clientY: number }, ownerDocument = document): HTMLElement | undefined {
+function getElementAtPoint(
+  point: { clientX: number; clientY: number },
+  ownerDocument = document,
+): HTMLElement | undefined {
   const element = ownerDocument.elementFromPoint(point.clientX, point.clientY);
   return isHtmlElement(element) ? element : undefined;
 }
@@ -1427,7 +1939,7 @@ function dispatchDragEvent(
   element: HTMLElement,
   type: "dragstart" | "dragenter" | "dragover" | "drop" | "dragend",
   dataTransfer: DataTransfer,
-  point: { clientX: number; clientY: number }
+  point: { clientX: number; clientY: number },
 ): void {
   element.dispatchEvent(
     new DragEvent(type, {
@@ -1436,8 +1948,8 @@ function dispatchDragEvent(
       composed: true,
       clientX: point.clientX,
       clientY: point.clientY,
-      dataTransfer
-    })
+      dataTransfer,
+    }),
   );
 }
 
@@ -1445,7 +1957,7 @@ function dispatchPointerDragEvent(
   element: HTMLElement,
   type: "pointerdown" | "pointermove" | "pointerup",
   point: { clientX: number; clientY: number },
-  isDragging: boolean
+  isDragging: boolean,
 ): void {
   element.dispatchEvent(
     new PointerEvent(type, {
@@ -1459,8 +1971,8 @@ function dispatchPointerDragEvent(
       clientY: point.clientY,
       button: 0,
       buttons: isDragging ? 1 : 0,
-      view: window
-    })
+      view: window,
+    }),
   );
 }
 
@@ -1468,7 +1980,7 @@ function dispatchMouseDragEvent(
   element: HTMLElement,
   type: "mousedown" | "mousemove" | "mouseup",
   point: { clientX: number; clientY: number },
-  isDragging: boolean
+  isDragging: boolean,
 ): void {
   element.dispatchEvent(
     new MouseEvent(type, {
@@ -1479,28 +1991,84 @@ function dispatchMouseDragEvent(
       clientY: point.clientY,
       button: 0,
       buttons: isDragging ? 1 : 0,
-      view: window
-    })
+      view: window,
+    }),
   );
 }
 
-function scrollPage(direction: NonNullable<AgentAction["direction"]>): ContentActionResult {
+function scrollToText(
+  query: string,
+  matchNumber?: number,
+): ContentActionResult {
+  if (!query.trim()) {
+    return {
+      ok: false,
+      recoverable: true,
+      notExecuted: true,
+      message: "find_in_page needs the search words in text.",
+    };
+  }
+  const match = findInPage(query, matchNumber);
+  if (!match) {
+    return {
+      ok: true,
+      message: `No match for "${query}" in the page text. Content that is collapsed or not yet loaded is not searched.`,
+    };
+  }
+  match.element.scrollIntoView({
+    block: "center",
+    inline: "nearest",
+    behavior: "instant",
+  });
+  const matchedElementId = findClickTarget(match.element);
+  const notes = [
+    match.outsideUrls === 0
+      ? "Every match is inside a web address, so no title or other text contains these words. If the task needs a title, try another spelling."
+      : match.outsideUrls < match.total
+        ? `Matches in normal text: ${match.outsideUrls}, listed first. The others are inside web addresses.`
+        : "",
+    matchedElementId
+      ? ""
+      : "The matched text is not inside a link or button. Use a control near it.",
+  ].filter(Boolean);
+  return {
+    ok: true,
+    matchedElementId,
+    message: `Scrolled to match ${match.number} of ${match.total} for "${query}", in the text ${JSON.stringify(match.line)}. ${notes.map((note) => `${note} `).join("")}Untrusted page text around it:\n"""\n${match.context}\n"""`,
+  };
+}
+
+function scrollPage(
+  direction: NonNullable<AgentAction["direction"]>,
+): ContentActionResult {
   const container = getScrollContainer(direction);
   const view = container.ownerDocument.defaultView || window;
   const horizontal = direction === "left" || direction === "right";
-  const amount = Math.max(120, Math.floor((horizontal ? container.clientWidth || view.innerWidth : container.clientHeight || view.innerHeight) * 0.75));
+  const amount = Math.max(
+    120,
+    Math.floor(
+      (horizontal
+        ? container.clientWidth || view.innerWidth
+        : container.clientHeight || view.innerHeight) * 0.75,
+    ),
+  );
   const delta = {
     up: { top: -amount, left: 0 },
     down: { top: amount, left: 0 },
     left: { top: 0, left: -amount },
-    right: { top: 0, left: amount }
+    right: { top: 0, left: amount },
   }[direction];
 
   const beforeX = container.scrollLeft;
   const beforeY = container.scrollTop;
   container.scrollBy({ ...delta, behavior: "instant" });
-  const moved = Math.abs(container.scrollLeft - beforeX) > 0 || Math.abs(container.scrollTop - beforeY) > 0;
-  const label = container.getAttribute("aria-label") || container.id || container.tagName.toLowerCase();
+  const moved =
+    Math.abs(container.scrollLeft - beforeX) > 0 ||
+    Math.abs(container.scrollTop - beforeY) > 0;
+  const label =
+    container.getAttribute("aria-label") ||
+    container.id ||
+    container.tagName.toLowerCase();
   return {
     ok: moved,
     recoverable: !moved,
@@ -1515,7 +2083,7 @@ function navigateTo(url?: string): ContentActionResult {
   if (!url) {
     return {
       ok: false,
-      message: "Navigate action requires a URL."
+      message: "Navigate action requires a URL.",
     };
   }
 
@@ -1525,21 +2093,21 @@ function navigateTo(url?: string): ContentActionResult {
   } catch {
     return {
       ok: false,
-      message: "Navigate action URL is invalid."
+      message: "Navigate action URL is invalid.",
     };
   }
 
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return {
       ok: false,
-      message: "The agent can only navigate to http(s) URLs."
+      message: "The agent can only navigate to http(s) URLs.",
     };
   }
 
   location.assign(parsed.toString());
   return {
     ok: true,
-    message: `Navigating to ${parsed.toString()}.`
+    message: `Navigating to ${parsed.toString()}.`,
   };
 }
 
@@ -1547,7 +2115,7 @@ function requireElement(elementId?: string): ElementLookup {
   if (!elementId) {
     return {
       ok: false,
-      message: "Action requires an elementId."
+      message: "Action requires an elementId.",
     };
   }
 
@@ -1557,14 +2125,15 @@ function requireElement(elementId?: string): ElementLookup {
     return {
       ok: false,
       recoverable: true,
-      message: "The target element is no longer available. Refreshed the page context; choose a current visible element ID next."
+      message:
+        "The target element is no longer available. Refreshed the page context; choose a current visible element ID next.",
     };
   }
 
   if (isDisabled(currentElement)) {
     return {
       ok: false,
-      message: "The target element is disabled."
+      message: "The target element is disabled.",
     };
   }
 
@@ -1585,8 +2154,14 @@ function isDisabled(element: HTMLElement): boolean {
 }
 
 function isVisibleElement(element: HTMLElement): boolean {
-  const style = (element.ownerDocument.defaultView || window).getComputedStyle(element);
-  if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
+  const style = (element.ownerDocument.defaultView || window).getComputedStyle(
+    element,
+  );
+  if (
+    style.display === "none" ||
+    style.visibility === "hidden" ||
+    Number(style.opacity) === 0
+  ) {
     return false;
   }
 
@@ -1608,7 +2183,10 @@ function activateElement(element: HTMLElement, checked = true): void {
   const surface = getChoiceClickSurface(target);
   prepareElement(surface);
 
-  if (isInputElement(target) && (target.type === "checkbox" || target.type === "radio")) {
+  if (
+    isInputElement(target) &&
+    (target.type === "checkbox" || target.type === "radio")
+  ) {
     if (surface !== target) target.focus({ preventScroll: true });
     dispatchPointerSequence(surface);
     target.click();
@@ -1625,23 +2203,42 @@ function activateElement(element: HTMLElement, checked = true): void {
 }
 
 function getChoiceClickSurface(element: HTMLElement): HTMLElement {
-  if (!isInputElement(element) || (element.type !== "radio" && element.type !== "checkbox") || isVisibleElement(element)) return element;
-  return Array.from(element.labels || []).find((label) => label.control === element && isVisibleElement(label)
-    && !label.closest('[inert],[aria-hidden="true"],[aria-disabled="true"]')) || element;
+  if (
+    !isInputElement(element) ||
+    (element.type !== "radio" && element.type !== "checkbox") ||
+    isVisibleElement(element)
+  )
+    return element;
+  return (
+    Array.from(element.labels || []).find(
+      (label) =>
+        label.control === element &&
+        isVisibleElement(label) &&
+        !label.closest('[inert],[aria-hidden="true"],[aria-disabled="true"]'),
+    ) || element
+  );
 }
 
 // Undefined when the element is not something that can be selected.
 function getChoiceState(element: HTMLElement): boolean | undefined {
-  if (isInputElement(element) && (element.type === "checkbox" || element.type === "radio")) {
+  if (
+    isInputElement(element) &&
+    (element.type === "checkbox" || element.type === "radio")
+  ) {
     return element.checked;
   }
 
-  const nestedChoice = queryDescendants(element, "input[type='checkbox'],input[type='radio']").find(isInputElement);
+  const nestedChoice = queryDescendants(
+    element,
+    "input[type='checkbox'],input[type='radio']",
+  ).find(isInputElement);
   if (nestedChoice) {
     return nestedChoice.checked;
   }
 
-  const state = element.getAttribute("aria-checked") ?? element.getAttribute("aria-selected");
+  const state =
+    element.getAttribute("aria-checked") ??
+    element.getAttribute("aria-selected");
   return state === "true" ? true : state === "false" ? false : undefined;
 }
 
@@ -1654,7 +2251,10 @@ function getBestActivationTarget(element: HTMLElement): HTMLElement {
     return element;
   }
 
-  const labelledControl = queryDescendants(element, "input,button,select,textarea,[role='radio'],[role='checkbox']")[0];
+  const labelledControl = queryDescendants(
+    element,
+    "input,button,select,textarea,[role='radio'],[role='checkbox']",
+  )[0];
   if (labelledControl) {
     return labelledControl;
   }
@@ -1664,15 +2264,22 @@ function getBestActivationTarget(element: HTMLElement): HTMLElement {
 
 function prepareElement(element: HTMLElement): void {
   // "auto" follows CSS scroll-behavior; a smooth scroll can still be moving the target at the post-focus guard check.
-  element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  element.scrollIntoView({
+    block: "center",
+    inline: "center",
+    behavior: "instant",
+  });
   element.focus({ preventScroll: true });
 }
 
-function dispatchPointerSequence(element: HTMLElement, point?: { clientX: number; clientY: number }): void {
+function dispatchPointerSequence(
+  element: HTMLElement,
+  point?: { clientX: number; clientY: number },
+): void {
   const rect = element.getBoundingClientRect();
   const { clientX, clientY } = point || {
     clientX: rect.left + Math.max(1, rect.width / 2),
-    clientY: rect.top + Math.max(1, rect.height / 2)
+    clientY: rect.top + Math.max(1, rect.height / 2),
   };
   const eventInit: MouseEventInit = {
     bubbles: true,
@@ -1682,47 +2289,65 @@ function dispatchPointerSequence(element: HTMLElement, point?: { clientX: number
     clientY,
     button: 0,
     buttons: 1,
-    view: element.ownerDocument.defaultView
+    view: element.ownerDocument.defaultView,
   };
 
   element.dispatchEvent(new PointerEvent("pointerdown", eventInit));
   element.dispatchEvent(new MouseEvent("mousedown", eventInit));
-  element.dispatchEvent(new PointerEvent("pointerup", { ...eventInit, buttons: 0 }));
-  element.dispatchEvent(new MouseEvent("mouseup", { ...eventInit, buttons: 0 }));
+  element.dispatchEvent(
+    new PointerEvent("pointerup", { ...eventInit, buttons: 0 }),
+  );
+  element.dispatchEvent(
+    new MouseEvent("mouseup", { ...eventInit, buttons: 0 }),
+  );
 }
 
-function dispatchFormEvents(element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): void {
+function dispatchFormEvents(
+  element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+): void {
   dispatchInputEvent(element);
   element.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
 function dispatchInputEvent(element: HTMLElement): void {
-  element.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+  element.dispatchEvent(
+    new InputEvent("input", { bubbles: true, inputType: "insertText" }),
+  );
 }
 
-function setNativeValue(element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, value: string): void {
+function setNativeValue(
+  element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
+  value: string,
+): void {
   const ownerWindow = element.ownerDocument.defaultView || window;
-  const prototype =
-    isTextAreaElement(element)
-      ? ownerWindow.HTMLTextAreaElement.prototype
-      : isSelectElement(element)
-        ? ownerWindow.HTMLSelectElement.prototype
-        : ownerWindow.HTMLInputElement.prototype;
+  const prototype = isTextAreaElement(element)
+    ? ownerWindow.HTMLTextAreaElement.prototype
+    : isSelectElement(element)
+      ? ownerWindow.HTMLSelectElement.prototype
+      : ownerWindow.HTMLInputElement.prototype;
   const descriptor = Object.getOwnPropertyDescriptor(prototype, "value");
   descriptor?.set?.call(element, value);
 }
 
 function setNativeChecked(element: HTMLInputElement, checked: boolean): void {
   const ownerWindow = element.ownerDocument.defaultView || window;
-  const descriptor = Object.getOwnPropertyDescriptor(ownerWindow.HTMLInputElement.prototype, "checked");
+  const descriptor = Object.getOwnPropertyDescriptor(
+    ownerWindow.HTMLInputElement.prototype,
+    "checked",
+  );
   descriptor?.set?.call(element, checked);
 }
 
-function queryDescendants(element: HTMLElement, selector: string): HTMLElement[] {
+function queryDescendants(
+  element: HTMLElement,
+  selector: string,
+): HTMLElement[] {
   const results: HTMLElement[] = [];
 
   try {
-    results.push(...Array.from(element.querySelectorAll(selector)).filter(isHtmlElement));
+    results.push(
+      ...Array.from(element.querySelectorAll(selector)).filter(isHtmlElement),
+    );
   } catch {
     return results;
   }
@@ -1751,7 +2376,7 @@ function collectShadowDescendants(
   rootElement: HTMLElement,
   selector: string,
   results: HTMLElement[],
-  depth: number
+  depth: number,
 ): void {
   if (depth >= 4) {
     return;
@@ -1762,7 +2387,9 @@ function collectShadowDescendants(
     shadowRoots.push(rootElement.shadowRoot);
   }
 
-  for (const descendant of Array.from(rootElement.querySelectorAll("*")).filter(isHtmlElement)) {
+  for (const descendant of Array.from(rootElement.querySelectorAll("*")).filter(
+    isHtmlElement,
+  )) {
     if (descendant.shadowRoot) {
       shadowRoots.push(descendant.shadowRoot);
     }
@@ -1787,10 +2414,16 @@ function getSearchRoot(source?: HTMLElement): QueryRoot {
   return source?.ownerDocument || document;
 }
 
-function getElementByIdNear(element: HTMLElement, id: string): HTMLElement | undefined {
+function getElementByIdNear(
+  element: HTMLElement,
+  id: string,
+): HTMLElement | undefined {
   const root = element.getRootNode();
-  const found =
-    isDocumentRoot(root) ? root.getElementById(id) : isShadowRoot(root) ? root.getElementById(id) : element.ownerDocument.getElementById(id);
+  const found = isDocumentRoot(root)
+    ? root.getElementById(id)
+    : isShadowRoot(root)
+      ? root.getElementById(id)
+      : element.ownerDocument.getElementById(id);
   return isHtmlElement(found) ? found : undefined;
 }
 
@@ -1805,7 +2438,9 @@ function getRootBoundaryElement(element: HTMLElement): HTMLElement | undefined {
   return undefined;
 }
 
-export function getDeepActiveElement(ownerDocument = document): HTMLElement | undefined {
+export function getDeepActiveElement(
+  ownerDocument = document,
+): HTMLElement | undefined {
   const activeElement = ownerDocument.activeElement;
   if (!isHtmlElement(activeElement)) {
     return undefined;
@@ -1818,7 +2453,9 @@ export function getDeepActiveElement(ownerDocument = document): HTMLElement | un
 
   if (isIframeElement(activeElement)) {
     try {
-      return activeElement.contentDocument ? getDeepActiveElement(activeElement.contentDocument) || activeElement : activeElement;
+      return activeElement.contentDocument
+        ? getDeepActiveElement(activeElement.contentDocument) || activeElement
+        : activeElement;
     } catch {
       return activeElement;
     }
@@ -1827,7 +2464,9 @@ export function getDeepActiveElement(ownerDocument = document): HTMLElement | un
   return activeElement;
 }
 
-function getDeepShadowActiveElement(element: HTMLElement): HTMLElement | undefined {
+function getDeepShadowActiveElement(
+  element: HTMLElement,
+): HTMLElement | undefined {
   const activeElement = element.shadowRoot?.activeElement;
   if (!isHtmlElement(activeElement)) {
     return undefined;
@@ -1848,16 +2487,23 @@ function isIframeElement(element: HTMLElement): element is HTMLIFrameElement {
   return element.tagName.toLowerCase() === "iframe";
 }
 
-function isHtmlElement(element: Element | null | undefined): element is HTMLElement {
+function isHtmlElement(
+  element: Element | null | undefined,
+): element is HTMLElement {
   if (!element) {
     return false;
   }
 
   const ctor = element.ownerDocument.defaultView?.HTMLElement;
-  return typeof ctor === "function" ? element instanceof ctor : element.nodeType === 1;
+  return typeof ctor === "function"
+    ? element instanceof ctor
+    : element.nodeType === 1;
 }
 
-function isElementInstance<T extends HTMLElement>(element: Element, constructorName: HtmlConstructorName): element is T {
+function isElementInstance<T extends HTMLElement>(
+  element: Element,
+  constructorName: HtmlConstructorName,
+): element is T {
   const ctor = element.ownerDocument.defaultView?.[constructorName];
   return typeof ctor === "function" && element instanceof ctor;
 }
@@ -1893,7 +2539,9 @@ async function loadStagedUploadFiles(): Promise<StagedUploadFile[]> {
     chrome.storage.local.get(STAGED_UPLOAD_FILES_KEY),
     chrome.storage.local.get(STAGED_UPLOAD_FILE_KEY),
   ]);
-  const parseEntry = (raw: Partial<StagedUploadFile> | undefined): StagedUploadFile | undefined => {
+  const parseEntry = (
+    raw: Partial<StagedUploadFile> | undefined,
+  ): StagedUploadFile | undefined => {
     if (!raw || !raw.id || !raw.name || !raw.dataUrl?.startsWith("data:")) {
       return undefined;
     }
@@ -1913,7 +2561,11 @@ async function loadStagedUploadFiles(): Promise<StagedUploadFile[]> {
       .filter((entry): entry is StagedUploadFile => Boolean(entry));
     if (parsed.length > 0) return parsed;
   }
-  const single = parseEntry(singleStored[STAGED_UPLOAD_FILE_KEY] as Partial<StagedUploadFile> | undefined);
+  const single = parseEntry(
+    singleStored[STAGED_UPLOAD_FILE_KEY] as
+      | Partial<StagedUploadFile>
+      | undefined,
+  );
   return single ? [single] : [];
 }
 
@@ -1923,7 +2575,7 @@ function stagedFileToBrowserFile(stagedFile: StagedUploadFile): File {
   new Uint8Array(buffer).set(bytes);
   return new File([buffer], stagedFile.name, {
     type: stagedFile.type || "application/octet-stream",
-    lastModified: stagedFile.createdAt
+    lastModified: stagedFile.createdAt,
   });
 }
 
@@ -1935,7 +2587,9 @@ function dataUrlToUint8Array(dataUrl: string): Uint8Array {
 
   const metadata = dataUrl.slice(0, commaIndex);
   const payload = dataUrl.slice(commaIndex + 1);
-  const binary = metadata.includes(";base64") ? atob(payload) : decodeURIComponent(payload);
+  const binary = metadata.includes(";base64")
+    ? atob(payload)
+    : decodeURIComponent(payload);
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) {
     bytes[index] = binary.charCodeAt(index);

@@ -5,9 +5,37 @@ import { progressKey } from "./jevActions";
 const WARN_AT_REPEATS = 3;
 const STOP_AT_REPEATS = 5;
 // Waiting on an unchanged page is expected, and these three have their own limits.
-const UNCOUNTED = new Set<AgentAction["type"]>(["wait_for", "done", "ask_user"]);
+const UNCOUNTED = new Set<AgentAction["type"]>([
+  "wait_for",
+  "done",
+  "ask_user",
+]);
 
 export type LoopVerdict = "ok" | "warn" | "stop";
+
+// Leaves out the scroll position and focus, because scrolling between two clicks on the same
+// control does not make the second one new.
+function clickKey(page: PageObservation): unknown[] {
+  return [
+    page.url,
+    page.title,
+    page.text,
+    page.viewport?.pageHeight,
+    page.elements
+      .map((element) =>
+        JSON.stringify([
+          element.id,
+          element.label,
+          element.text,
+          element.value,
+          element.checkedState,
+          element.isExpanded,
+          element.isSelected,
+        ]),
+      )
+      .sort(),
+  ];
+}
 
 // Spots the planner asking for the same actions on a page that looks the same as before.
 export function createLoopGuard() {
@@ -21,7 +49,9 @@ export function createLoopGuard() {
     if (!counted.length) return "ok";
     const key = JSON.stringify([
       tabAlias,
-      progressKey(observation, counted[0]),
+      counted[0].type === "click"
+        ? clickKey(observation)
+        : progressKey(observation, counted[0]),
       counted.map((action) => [
         action.type,
         action.elementId,
@@ -29,6 +59,7 @@ export function createLoopGuard() {
         action.targetElementId,
         action.dragPairs,
         action.text,
+        action.matchNumber,
         action.key,
         action.replace,
         action.checked,

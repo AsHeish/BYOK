@@ -35,6 +35,7 @@ const ALLOWED_WORKER_ACTION_TYPES = new Set<AgentActionType>([
   "summarize_page",
   "read_page",
   "scroll",
+  "find_in_page",
   "navigate",
   "go_back",
   "go_forward",
@@ -65,6 +66,7 @@ const BATCH_HALT_ACTION_TYPES = new Set<AgentActionType>([
   "reload",
   "wait_for",
   "read_page",
+  "find_in_page",
 ]);
 
 export interface ParallelWorkerTabHandle {
@@ -87,7 +89,9 @@ export interface ParallelWorkersHost {
   parentSignal: AbortSignal;
   openWorkerTab: (
     url: string,
-  ) => Promise<{ ok: true; tab: ParallelWorkerTabHandle } | { ok: false; message: string }>;
+  ) => Promise<
+    { ok: true; tab: ParallelWorkerTabHandle } | { ok: false; message: string }
+  >;
   closeWorkerTab: (tabId: number) => Promise<void>;
   isWorkerTabOwned: (tabId: number) => Promise<boolean>;
   observeTab: (tabId: number) => Promise<PageObservation>;
@@ -97,7 +101,12 @@ export interface ParallelWorkersHost {
     tabAlias: string,
     action: AgentAction,
     signal: AbortSignal,
-  ) => Promise<{ ok: boolean; message: string; recoverable?: boolean; observation?: PageObservation }>;
+  ) => Promise<{
+    ok: boolean;
+    message: string;
+    recoverable?: boolean;
+    observation?: PageObservation;
+  }>;
   requestModel: (
     messages: ChatMessage[],
     signal: AbortSignal,
@@ -119,7 +128,10 @@ export interface ParallelWorkersHost {
     tabAlias: string;
     observation: PageObservation;
   }) => void;
-  onLog: (level: "info" | "success" | "warning" | "error", message: string) => void;
+  onLog: (
+    level: "info" | "success" | "warning" | "error",
+    message: string,
+  ) => void;
   onWorkersChange: (workers: ParallelWorkerStatus[]) => void;
   sleep: (ms: number) => Promise<void>;
 }
@@ -138,7 +150,11 @@ export function startParallelWorkerBatch(
   const maxConcurrency = clampMaxParallelTabs(host.settings.maxParallelTabs);
   const statuses: ParallelWorkerStatus[] = specs.map((spec, index) => ({
     id: createId("worker"),
-    label: (spec.label || formatUrlLabel(spec.url) || `Worker ${index + 1}`).slice(0, 48),
+    label: (
+      spec.label ||
+      formatUrlLabel(spec.url) ||
+      `Worker ${index + 1}`
+    ).slice(0, 48),
     url: spec.url,
     status: "queued",
     step: 0,
@@ -154,9 +170,17 @@ export function startParallelWorkerBatch(
     host.onWorkersChange(statuses.map((entry) => ({ ...entry })));
   };
 
-  const stopWorker = (workerId: string, reason = "Stopped by user."): boolean => {
+  const stopWorker = (
+    workerId: string,
+    reason = "Stopped by user.",
+  ): boolean => {
     const status = statuses.find((entry) => entry.id === workerId);
-    if (!status || status.status === "completed" || status.status === "failed" || status.status === "stopped") {
+    if (
+      !status ||
+      status.status === "completed" ||
+      status.status === "failed" ||
+      status.status === "stopped"
+    ) {
       return false;
     }
     workerStopReasons.set(workerId, reason);
@@ -172,7 +196,10 @@ export function startParallelWorkerBatch(
     return true;
   };
 
-  const stopWorkerByTabId = (tabId: number, reason = "Worker tab was closed or left the agent tab group."): boolean => {
+  const stopWorkerByTabId = (
+    tabId: number,
+    reason = "Worker tab was closed or left the agent tab group.",
+  ): boolean => {
     const workerId = tabToWorkerId.get(tabId);
     if (!workerId) {
       return false;
@@ -202,7 +229,8 @@ export function startParallelWorkerBatch(
       const status = statuses[index];
       if (status.status === "stopped" || host.parentSignal.aborted) {
         status.status = "stopped";
-        status.lastMessage = workerStopReasons.get(status.id) || "Stopped by user.";
+        status.lastMessage =
+          workerStopReasons.get(status.id) || "Stopped by user.";
         status.endedAt = Date.now();
         outcomes[index] = {
           id: status.id,
@@ -236,9 +264,7 @@ export function startParallelWorkerBatch(
   };
 
   const poolSize = Math.min(maxConcurrency, specs.length);
-  const promise = Promise.all(
-    Array.from({ length: poolSize }, () => runNext()),
-  )
+  const promise = Promise.all(Array.from({ length: poolSize }, () => runNext()))
     .then(() => outcomes)
     .finally(() => {
       host.parentSignal.removeEventListener("abort", onParentAbort);
@@ -291,7 +317,10 @@ async function runSingleWorker(
     tabToWorkerId.set(tab.tabId, status.id);
     status.lastMessage = `Opened ${tab.tabAlias}.`;
     emit();
-    host.onLog("info", `[${tab.tabAlias}] Parallel worker started: ${status.label}`);
+    host.onLog(
+      "info",
+      `[${tab.tabAlias}] Parallel worker started: ${status.label}`,
+    );
 
     let previousResult: string | undefined;
     let pendingDocument: FullPageDocument | undefined;
@@ -347,9 +376,16 @@ async function runSingleWorker(
         pendingDocument = undefined;
       } catch (error) {
         if (signal.aborted || error instanceof ModelRequestCancelledError) {
-          return finalizeStoppedWorker(status, stopReasons.get(status.id), emit);
+          return finalizeStoppedWorker(
+            status,
+            stopReasons.get(status.id),
+            emit,
+          );
         }
-        if (error instanceof ModelClientError && /JSON|schema/i.test(error.message)) {
+        if (
+          error instanceof ModelClientError &&
+          /JSON|schema/i.test(error.message)
+        ) {
           previousResult = `Invalid model JSON: ${error.message}. Return valid strict JSON.`;
           await host.sleep(300);
           continue;
@@ -362,13 +398,18 @@ async function runSingleWorker(
       }
 
       const actions = getWorkerActions(modelResponse, maxActions);
-      const disallowed = actions.find((action) => !ALLOWED_WORKER_ACTION_TYPES.has(action.type));
+      const disallowed = actions.find(
+        (action) => !ALLOWED_WORKER_ACTION_TYPES.has(action.type),
+      );
       if (disallowed) {
         previousResult = `Action "${disallowed.type}" is not allowed inside a parallel worker. Operate only on ${tab.tabAlias} and finish with done.`;
         continue;
       }
 
-      if (actions.some((action) => action.type === "done") && actions.length !== 1) {
+      if (
+        actions.some((action) => action.type === "done") &&
+        actions.length !== 1
+      ) {
         previousResult = "done must be the only action in its batch.";
         continue;
       }
@@ -413,7 +454,10 @@ async function runSingleWorker(
         status.lastMessage = summary.slice(0, 140);
         status.endedAt = Date.now();
         emit();
-        host.onLog("success", `[${tab.tabAlias}] Parallel worker completed: ${status.label}`);
+        host.onLog(
+          "success",
+          `[${tab.tabAlias}] Parallel worker completed: ${status.label}`,
+        );
         return {
           id: status.id,
           label: status.label,
@@ -428,7 +472,11 @@ async function runSingleWorker(
       let lastObservation = observation;
       for (const rawAction of actions) {
         if (signal.aborted) {
-          return finalizeStoppedWorker(status, stopReasons.get(status.id), emit);
+          return finalizeStoppedWorker(
+            status,
+            stopReasons.get(status.id),
+            emit,
+          );
         }
         if (!(await host.isWorkerTabOwned(tab.tabId))) {
           return finalizeStoppedWorker(
@@ -453,12 +501,21 @@ async function runSingleWorker(
 
         if (action.type === "read_page") {
           pendingDocument = await host.readTabDocument(tab.tabId);
-          batchMessages.push(`Read full page document for ${pendingDocument.title || pendingDocument.url}.`);
+          batchMessages.push(
+            `Read full page document for ${pendingDocument.title || pendingDocument.url}.`,
+          );
           break;
         }
 
-        const target = lastObservation.elements.find((element) => element.id === action.elementId);
-        const result = await host.executeTabAction(tab.tabId, tab.tabAlias, action, signal);
+        const target = lastObservation.elements.find(
+          (element) => element.id === action.elementId,
+        );
+        const result = await host.executeTabAction(
+          tab.tabId,
+          tab.tabAlias,
+          action,
+          signal,
+        );
         batchMessages.push(result.message);
         if (result.observation) {
           lastObservation = result.observation;
@@ -512,7 +569,10 @@ async function runSingleWorker(
     status.lastMessage = message;
     status.endedAt = Date.now();
     emit();
-    host.onLog("error", `[${tab?.tabAlias || status.label}] Parallel worker failed: ${message}`);
+    host.onLog(
+      "error",
+      `[${tab?.tabAlias || status.label}] Parallel worker failed: ${message}`,
+    );
     return {
       id: status.id,
       label: status.label,

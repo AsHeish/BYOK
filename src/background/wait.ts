@@ -60,6 +60,7 @@ const AUTO_SETTLE_ACTION_TYPES = new Set<AgentAction["type"]>([
   "hover",
   "click_at",
   "scroll",
+  "find_in_page",
 ]);
 
 export function advanceDomStability(
@@ -69,14 +70,19 @@ export function advanceDomStability(
   readyState: DocumentReadyState,
   requiredSamples: number,
 ): DomStabilityProgress {
-  const nextSamples = readyState === "complete" && nextSignature === previousSignature
-    ? stableSamples + 1
-    : 1;
+  const nextSamples =
+    readyState === "complete" && nextSignature === previousSignature
+      ? stableSamples + 1
+      : 1;
   return {
     signature: nextSignature,
     stableSamples: nextSamples,
     matched: readyState === "complete" && nextSamples >= requiredSamples,
   };
+}
+
+export function isPageTimeout(error: unknown): boolean {
+  return error instanceof Error && error.message.includes("page stopped responding");
 }
 
 export function needsAutomaticDomSettlement(actions: AgentAction[]): boolean {
@@ -95,8 +101,15 @@ export async function waitForDomSettlement(
   let stableSamples = 0;
   let readySamples = 0;
   const startedAt = Date.now();
+  let sampleCount = 0;
 
-  for (let sampleCount = 1; sampleCount <= config.maximumSamples; sampleCount += 1) {
+  // The time limit also holds when each check of a heavy page is slow.
+  const timeLimitMs = config.maximumSamples * config.sampleIntervalMs;
+  while (
+    sampleCount < config.maximumSamples &&
+    Date.now() - startedAt < timeLimitMs
+  ) {
+    sampleCount += 1;
     if (isCancelled()) {
       return { settled: false, cancelled: true, sampleCount: sampleCount - 1 };
     }
@@ -151,6 +164,6 @@ export async function waitForDomSettlement(
   return {
     settled: false,
     cancelled: false,
-    sampleCount: config.maximumSamples,
+    sampleCount,
   };
 }

@@ -77,6 +77,21 @@ describe("DOM stability", () => {
     expect(sample).toBe(5);
   });
 
+  it("keeps its time limit when each check of the page is slow", async () => {
+    let now = 0;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const result = await waitForDomSettlement(
+      async () => {
+        now += 1_000;
+        return { signature: "stable", readyState: "complete" };
+      },
+      async () => undefined,
+      () => false,
+    );
+    expect(result).toEqual({ settled: false, cancelled: false, sampleCount: 3 });
+    vi.restoreAllMocks();
+  });
+
   it("stops sampling when the task is cancelled", async () => {
     let cancelled = false;
     let samples = 0;

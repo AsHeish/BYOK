@@ -1,17 +1,30 @@
 import type { AgentAction, DomElementInfo } from "./types";
 
-type StepTarget = Pick<DomElementInfo, "label" | "text" | "placeholder" | "name">;
+type StepTarget = Pick<
+  DomElementInfo,
+  "label" | "text" | "placeholder" | "name"
+>;
 
 const MAX_NAME_CHARS = 90;
 
 // Describes an action the way a person would, without element IDs or typed values.
 // Returns undefined for actions that are not a step of their own, such as the final answer.
-export function describeStep(action: AgentAction, target?: StepTarget): string | undefined {
-  const name = (target?.label || target?.text || target?.placeholder || target?.name || "")
+export function describeStep(
+  action: AgentAction,
+  target?: StepTarget,
+): string | undefined {
+  const name = (
+    target?.label ||
+    target?.text ||
+    target?.placeholder ||
+    target?.name ||
+    ""
+  )
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, MAX_NAME_CHARS);
-  const named = (withName: string, without: string) => (name ? `${withName} "${name}"` : without);
+  const named = (withName: string, without: string) =>
+    name ? `${withName} "${name}"` : without;
 
   switch (action.type) {
     case "click":
@@ -51,6 +64,8 @@ export function describeStep(action: AgentAction, target?: StepTarget): string |
       return "Read the page";
     case "inspect_screenshot":
       return "Look at the page";
+    case "find_in_page":
+      return "Search the page";
     case "wait_for":
       return "Wait for the page";
     case "list_downloads":

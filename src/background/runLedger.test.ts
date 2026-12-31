@@ -159,4 +159,16 @@ describe("requirement completion ledger", () => {
       "completed",
     )).toContain("The multi-item task has no enumerated item list or expected item count.");
   });
+
+  it("gives a reason for each update it does not save", () => {
+    const [withItems] = createIssueRequirements();
+    const [plain] = createRequirements("Summarize", [{ text: "Summarize" }], 1);
+    const reject = (update: AgentRequirementUpdate) =>
+      updateRequirements([withItems, plain], [update], [evidence("real")]).rejected;
+
+    expect(reject({ requirementId: withItems.id, status: "satisfied", evidenceIds: ["real"] })[0]).toContain("itemUpdates");
+    expect(reject({ requirementId: plain.id, status: "satisfied", evidenceIds: ["invented"] })[0]).toContain("Evidence ledger");
+    expect(reject({ requirementId: "req-x", status: "satisfied" })[0]).toContain("not a requirement ID");
+    expect(reject({ requirementId: plain.id, status: "satisfied", evidenceIds: ["real"] })).toEqual([]);
+  });
 });

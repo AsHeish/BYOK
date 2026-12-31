@@ -27,6 +27,16 @@ describe("loop guard", () => {
     expect(check(page(), [click], "tab-2")).toBe("ok");
   });
 
+  it("counts the same click again after scrolling, but not after new content", () => {
+    const check = createLoopGuard();
+    const scrolled = (scrollY: number, pageHeight = 2000) =>
+      ({ ...page(), viewport: { scrollY, pageHeight } }) as unknown as PageObservation;
+    check(scrolled(0), [click], "tab-1");
+    check(scrolled(400), [click], "tab-1");
+    expect(check(scrolled(800), [click], "tab-1")).toBe("warn");
+    expect(check(scrolled(800, 3000), [click], "tab-1")).toBe("ok");
+  });
+
   it("ignores waiting", () => {
     const check = createLoopGuard();
     const wait: AgentAction = { type: "wait_for" };

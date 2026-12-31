@@ -43,11 +43,7 @@ const CHAT_TEMPLATE_TOKEN =
 const TEMPLATE_TOKEN_HINT =
   "the inference server kept generating past the end of the model turn. Check its stop tokens and chat template.";
 
-type PromptCacheStrategy =
-  | "none"
-  | "openai"
-  | "anthropic"
-  | "automatic-prefix";
+type PromptCacheStrategy = "none" | "openai" | "anthropic" | "automatic-prefix";
 type ModelApi = OpenAiApi | "anthropic";
 
 interface ModelEndpoint {
@@ -387,7 +383,10 @@ export async function requestAgentStep(
     }
 
     const retryDelayMs = getRetryDelayMs(result, transientRetries);
-    if (retryDelayMs !== undefined && transientRetries < MAX_TRANSIENT_RETRIES) {
+    if (
+      retryDelayMs !== undefined &&
+      transientRetries < MAX_TRANSIENT_RETRIES
+    ) {
       await waitToRetry(
         `The model provider returned HTTP ${result.status}`,
         retryDelayMs,
@@ -683,7 +682,8 @@ export async function requestStreamingText(
     } catch (error) {
       // Text already shown cannot be taken back, so only an empty answer is retried.
       if (received || retries >= MAX_TRANSIENT_RETRIES) throw error;
-      const response = error instanceof StreamHttpError ? error.response : undefined;
+      const response =
+        error instanceof StreamHttpError ? error.response : undefined;
       const delayMs = response
         ? getRetryDelayMs(response, retries)
         : isNetworkError(error)
@@ -798,7 +798,11 @@ async function streamTextOnce(
       ) {
         accumulated += parsed.delta.text;
         onDelta(parsed.delta.text);
-      } else if (eventType === "message_start" && isRecord(parsed.message) && isRecord(parsed.message.usage)) {
+      } else if (
+        eventType === "message_start" &&
+        isRecord(parsed.message) &&
+        isRecord(parsed.message.usage)
+      ) {
         const u = parsed.message.usage as Record<string, number | undefined>;
         streamedUsage = {
           prompt_tokens: u.input_tokens,
@@ -809,7 +813,8 @@ async function streamTextOnce(
         const u = parsed.usage as Record<string, number | undefined>;
         streamedUsage = {
           ...streamedUsage,
-          completion_tokens: u.output_tokens ?? streamedUsage?.completion_tokens,
+          completion_tokens:
+            u.output_tokens ?? streamedUsage?.completion_tokens,
           total_tokens:
             (streamedUsage?.prompt_tokens || 0) +
             (u.output_tokens ?? streamedUsage?.completion_tokens ?? 0),
@@ -820,10 +825,17 @@ async function streamTextOnce(
 
     if (endpoint.api === "responses") {
       const eventType = typeof parsed.type === "string" ? parsed.type : "";
-      if (eventType === "response.output_text.delta" && typeof parsed.delta === "string") {
+      if (
+        eventType === "response.output_text.delta" &&
+        typeof parsed.delta === "string"
+      ) {
         accumulated += parsed.delta;
         onDelta(parsed.delta);
-      } else if (eventType === "response.completed" && isRecord(parsed.response) && isRecord(parsed.response.usage)) {
+      } else if (
+        eventType === "response.completed" &&
+        isRecord(parsed.response) &&
+        isRecord(parsed.response.usage)
+      ) {
         const u = parsed.response.usage as {
           input_tokens?: number;
           output_tokens?: number;
@@ -843,7 +855,11 @@ async function streamTextOnce(
     // OpenAI-compatible Chat Completions SSE
     const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
     const first = choices[0];
-    if (isRecord(first) && isRecord(first.delta) && typeof first.delta.content === "string") {
+    if (
+      isRecord(first) &&
+      isRecord(first.delta) &&
+      typeof first.delta.content === "string"
+    ) {
       accumulated += first.delta.content;
       onDelta(first.delta.content);
     }
@@ -877,7 +893,14 @@ async function streamTextOnce(
       throw new ModelRequestCancelledError();
     }
     if (!result.ok) {
-      const usage = buildUsageEvent(settings, streamedUsage, startedAt, 1, result.status, false);
+      const usage = buildUsageEvent(
+        settings,
+        streamedUsage,
+        startedAt,
+        1,
+        result.status,
+        false,
+      );
       throw new StreamHttpError(result, usage);
     }
 
@@ -896,7 +919,14 @@ async function streamTextOnce(
       }
     }
 
-    const usage = buildUsageEvent(settings, streamedUsage, startedAt, 1, result.status, true);
+    const usage = buildUsageEvent(
+      settings,
+      streamedUsage,
+      startedAt,
+      1,
+      result.status,
+      true,
+    );
     return { text: accumulated.trim(), usage };
   } catch (error) {
     if (error instanceof ModelRequestCancelledError || signal?.aborted) {
@@ -983,7 +1013,13 @@ async function sendModelRequest(args: {
         .map((m) => getMessageText(m.content))
         .join("\n\n");
       body.system = useAnthropicCache
-        ? [{ type: "text", text: systemText, cache_control: { type: "ephemeral" } }]
+        ? [
+            {
+              type: "text",
+              text: systemText,
+              cache_control: { type: "ephemeral" },
+            },
+          ]
         : systemText;
     }
     if (args.settings.disableThinking !== true) {
@@ -1126,7 +1162,13 @@ function toAnthropicMessages(
       return {
         role,
         content: shouldCacheFirstUser
-          ? [{ type: "text", text: message.content, cache_control: { type: "ephemeral" } }]
+          ? [
+              {
+                type: "text",
+                text: message.content,
+                cache_control: { type: "ephemeral" },
+              },
+            ]
           : message.content,
       };
     }
@@ -1240,7 +1282,10 @@ function readModelOutput(api: ModelApi, data: unknown): ModelOutput {
         cached_tokens: cachedTokens,
       },
       errorMessage: anthropic.error?.message,
-      finishReason: anthropic.stop_reason === "max_tokens" ? "length" : anthropic.stop_reason,
+      finishReason:
+        anthropic.stop_reason === "max_tokens"
+          ? "length"
+          : anthropic.stop_reason,
       hasOutput: Boolean(anthropic.content?.length),
     };
   }
@@ -1986,9 +2031,12 @@ function normalizeAgentAction(value: unknown): AgentAction[] {
     getString(value.target_id);
   const action: AgentAction = {
     type,
-    suggestions: type === "ask_user"
-      ? getStringArray(value.suggestions)?.filter(item => item.trim() && item.length <= 100).slice(0, 3)
-      : undefined,
+    suggestions:
+      type === "ask_user"
+        ? getStringArray(value.suggestions)
+            ?.filter((item) => item.trim() && item.length <= 100)
+            .slice(0, 3)
+        : undefined,
     elementId,
     elementIds:
       getStringArray(value.elementIds) || getStringArray(value.element_ids),
@@ -2010,7 +2058,9 @@ function normalizeAgentAction(value: unknown): AgentAction[] {
     text:
       getString(value.text) ||
       getString(value.value) ||
-      getString(value.answer),
+      getString(value.answer) ||
+      (type === "find_in_page" ? getString(value.query) : undefined),
+    matchNumber: getNumber(value.matchNumber) || getNumber(value.match_number),
     key: normalizeAgentKey(value.key) || normalizeAgentKey(value.text),
     url: getString(value.url),
     tabAlias:
@@ -2100,8 +2150,7 @@ function normalizeParallelTasks(
       if (!url || !goal) {
         return undefined;
       }
-      const maxSteps =
-        getNumber(entry.maxSteps) || getNumber(entry.max_steps);
+      const maxSteps = getNumber(entry.maxSteps) || getNumber(entry.max_steps);
       const closeOnFinish =
         typeof entry.closeOnFinish === "boolean"
           ? entry.closeOnFinish
@@ -2150,6 +2199,9 @@ function normalizeActionType(type: string): AgentAction["type"] | undefined {
     mouse_over: "hover",
     click_at: "click_at",
     click_position: "click_at",
+    find_in_page: "find_in_page",
+    find_text: "find_in_page",
+    search_page: "find_in_page",
     summarize_page: "summarize_page",
     page_summary: "summarize_page",
     summarize_webpage: "summarize_page",

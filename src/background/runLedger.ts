@@ -35,9 +35,9 @@ export function updateRequirements(
   updates: AgentRequirementUpdate[] | undefined,
   evidence: RunEvidence[],
   now = Date.now(),
-): { requirements: RunRequirement[]; changed: boolean } {
+): { requirements: RunRequirement[]; changed: boolean; rejected: string[] } {
   if (!updates?.length || requirements.length === 0) {
-    return { requirements, changed: false };
+    return { requirements, changed: false, rejected: [] };
   }
 
   const validEvidenceIds = new Set(evidence.map((item) => item.id));
@@ -82,7 +82,43 @@ export function updateRequirements(
     return next;
   });
 
-  return { requirements: nextRequirements, changed };
+  return {
+    requirements: nextRequirements,
+    changed,
+    rejected: getRejectedUpdates(nextRequirements, updates, validEvidenceIds),
+  };
+}
+
+// Without these reasons, the planner takes an ignored update for a saved one.
+function getRejectedUpdates(
+  requirements: RunRequirement[],
+  updates: AgentRequirementUpdate[],
+  validEvidenceIds: Set<string>,
+): string[] {
+  const getProblem = (
+    id: string,
+    update: Pick<AgentRequirementUpdate, "status" | "evidenceIds" | "blockedReason">,
+  ): string[] => {
+    if (update.status === "satisfied" && !filterValidEvidenceIds(update.evidenceIds, validEvidenceIds).length) {
+      return [`${id} is not saved as satisfied, because evidenceIds has no ID from the Evidence ledger.`];
+    }
+    return update.status === "blocked" && !update.blockedReason?.trim()
+      ? [`${id} is not saved as blocked, because blockedReason is missing.`]
+      : [];
+  };
+  return updates.flatMap((update) => {
+    const requirement = requirements.find((entry) => entry.id === update.requirementId);
+    if (!requirement) return [`${update.requirementId} is not a requirement ID.`];
+    const items = requirement.items || [];
+    if (!items.length) return getProblem(requirement.id, update);
+    if (update.status && update.status !== requirement.status && !update.itemUpdates?.length) {
+      return [`${requirement.id} has items, so its status comes from them. Send itemUpdates with each finished itemId.`];
+    }
+    return (update.itemUpdates || []).flatMap((itemUpdate) =>
+      items.some((item) => item.id === itemUpdate.itemId)
+        ? getProblem(itemUpdate.itemId, itemUpdate)
+        : [`${itemUpdate.itemId} is not an item ID of ${requirement.id}.`]);
+  }).slice(0, 10);
 }
 
 export function getCompletionLedgerIssues(
